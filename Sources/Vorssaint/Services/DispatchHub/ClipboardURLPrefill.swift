@@ -6,28 +6,23 @@ import Foundation
 
 /// Reads the newest URL from the general pasteboard, tracking `changeCount` so
 /// reopening the panel never re-fills an already-consumed link.
+@MainActor
 final class ClipboardURLPrefill {
-    private var lastConsumedChangeCount: Int = -1
+    private var lastConsumedChangeCount = -1
 
-    func consumeNewURL() -> String? {
-        let pb = NSPasteboard.general
-        let current = pb.changeCount
-        guard current != lastConsumedChangeCount else { return nil }
-        guard let raw = pb.string(forType: .string),
-              let url = DispatchRouter.parseURL(raw) else {
-            return nil
+    func read(newOnly: Bool = false, allowText: Bool = false) async -> String? {
+        let previous = newOnly ? lastConsumedChangeCount : -1
+        let result: (Int, String)? = await GeneralPasteboardAccess.shared.perform { expired in
+            let board = NSPasteboard.general
+            let count = board.changeCount
+            guard count != previous, !expired(), let raw = board.string(forType: .string),
+                  !expired(), board.changeCount == count else { return nil }
+            return (count, raw.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        lastConsumedChangeCount = current
-        return url.absoluteString
-    }
-
-    func readCurrentURL() -> String? {
-        let pb = NSPasteboard.general
-        guard let raw = pb.string(forType: .string),
-              let url = DispatchRouter.parseURL(raw) else {
-            return nil
-        }
-        lastConsumedChangeCount = pb.changeCount
+        guard !Task.isCancelled, let (count, raw) = result, !raw.isEmpty,
+              !newOnly || count != lastConsumedChangeCount else { return nil }
+        guard let url = DispatchRouter.parseURL(raw) else { return allowText ? raw : nil }
+        lastConsumedChangeCount = count
         return url.absoluteString
     }
 }

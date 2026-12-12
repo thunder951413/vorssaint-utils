@@ -25,10 +25,18 @@ final class NotchNotificationService: ObservableObject {
     private var reader: NotchNotificationReader?
     private var cancellation = DispatchWorkItem {}
     private var pendingScan: DispatchWorkItem?
+    private var pendingNativeRestore: DispatchWorkItem?
     private var generation = UUID()
     private var reading = false
     private var rescan = false
     private var running = false
+    /// Banners the island shows, whose originals stay out of sight.
+    private var shownIDs = Set<UUID>()
+    private var closingIDs = Set<UUID>()
+    private var placing = false
+    private var hidesNative = false
+    private var heldCheck: NotchNotificationInbox.ArrivalCheck?
+    private var heldWork: DispatchWorkItem?
     private let notifications = [kAXWindowCreatedNotification, kAXLayoutChangedNotification,
                                  kAXUIElementDestroyedNotification, kAXFocusedWindowChangedNotification]
 
@@ -37,6 +45,7 @@ final class NotchNotificationService: ObservableObject {
     func syncWithPreferences() {
         guard NotchNotificationSupport.isEnabled(), Permissions.shared.accessibility else { stop(); return }
         running = true
+        placeNative()
         if workspaceObservers.isEmpty {
             for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
                 workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) {
@@ -56,9 +65,19 @@ final class NotchNotificationService: ObservableObject {
         detach()
         guard let nextPID else { return }
         var created: AXObserver?
-        let callback: AXObserverCallback = { _, _, _, context in
+        let callback: AXObserverCallback = { _, element, name, context in
             guard let context else { return }
-            Unmanaged<NotchNotificationService>.fromOpaque(context).takeUnretainedValue().scheduleScan()
+            let service = Unmanaged<NotchNotificationService>.fromOpaque(context).takeUnretainedValue()
+            // A new window usually brings a banner, laid out a few hundredths
+            // of a second later. Reading it then lets a hidden original leave
+            // before it slides in. The regular pass still follows.
+            if name as String == kAXWindowCreatedNotification {
+                service.inbox.windowCreated(at: ProcessInfo.processInfo.systemUptime)
+                service.scheduleArrivalCheck()
+                service.prehide(element)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak service] in service?.scan() }
+            }
+            service.scheduleScan()
         }
         guard AXObserverCreate(nextPID, callback, &created) == .success, let created else { return }
         let app = AXUIElementCreateApplication(nextPID)
@@ -77,11 +96,51 @@ final class NotchNotificationService: ObservableObject {
         scan()
     }
 
+    /// Moves a window the center just made out of sight before its banner
+    /// draws. The pass that follows reads it there and decides whether it
+    /// stays away or comes back.
+    private func prehide(_ window: AXUIElement) {
+        guard monitoring, NotchNotificationSupport.dismissesNative(), NotchNotificationSupport.movesNativeWindow,
+              let reader else { return }
+        hidesNative = true
+        let requested = generation
+        queue.async { [weak self] in
+            reader.prehide(window)
+            let hidden = reader.hidesWindows
+            let retryDelay = reader.prehideRetryDelay
+            DispatchQueue.main.async {
+                guard let self, self.generation == requested else { return }
+                self.hidesNative = self.hidesNative || hidden
+                self.scheduleNativeRestore(after: retryDelay)
+            }
+        }
+    }
+
+    /// The reader supplies the remaining grace after moving the window. A
+    /// failed restoration schedules another pass even if AX stays silent.
+    private func scheduleNativeRestore(after delay: TimeInterval?) {
+        pendingNativeRestore?.cancel(); pendingNativeRestore = nil
+        guard let delay, monitoring else { return }
+        let requested = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == requested else { return }
+            self.pendingNativeRestore = nil
+            self.scheduleScan()
+        }
+        pendingNativeRestore = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func scheduleScan() {
         guard monitoring else { return }
         if reading { rescan = true; return }
         guard pendingScan == nil else { return }
-        let work = DispatchWorkItem { [weak self] in self?.pendingScan = nil; self?.scan() }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingScan = nil
+            // An early read may still be running. This pass must follow it.
+            if self.reading { self.rescan = true } else { self.scan() }
+        }
         pendingScan = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
@@ -91,11 +150,13 @@ final class NotchNotificationService: ObservableObject {
         reading = true
         let requested = generation
         queue.async { [weak self] in
+            NotchNotificationSources.refreshIfStale()
             let snapshot = reader.read()
             DispatchQueue.main.async {
                 guard let self, self.generation == requested else { return }
                 self.reading = false
                 if let snapshot { self.accept(snapshot.items) }
+                self.placeNative()
                 if self.rescan { self.rescan = false; self.scheduleScan() }
             }
         }
@@ -104,32 +165,64 @@ final class NotchNotificationService: ObservableObject {
     func icon(for app: String) -> NSImage? { appIcons[app] }
 
     private func accept(_ live: [NotchSystemNotification]) {
-        let applications = NSWorkspace.shared.runningApplications
-        let identities = applications.compactMap { app -> (name: String, bundleIdentifier: String)? in
-            guard let name = app.localizedName, let identifier = app.bundleIdentifier else { return nil }
-            return (name, identifier)
-        }
-        for name in Set(live.map { $0.content.app }) {
-            guard let identifier = NotchNotificationSupport.sourceBundleIdentifier(for: [name], applications: identities) else {
-                appIcons[name] = nil
-                continue
+        let sources = Dictionary(uniqueKeysWithValues: Set(live.map { $0.content.app }).map {
+            ($0, NotchNotificationSources.source(for: [$0])?.bundleIdentifier)
+        })
+        for (name, identifier) in sources {
+            guard let identifier else { appIcons[name] = nil; continue }
+            if appIcons[name] == nil {
+                appIcons[name] = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first?.icon
+                    ?? InstalledApps.url(for: identifier).map { NSWorkspace.shared.icon(forFile: $0.path) }
             }
-            appIcons[name] = applications.first(where: { $0.bundleIdentifier == identifier })?.icon
         }
         for item in live {
-            if let identifier = NotchNotificationSupport.sourceBundleIdentifier(for: [item.content.app], applications: identities) {
-                sourceApplications[item.id] = identifier
-            }
+            if let identifier = sources[item.content.app] ?? nil { sourceApplications[item.id] = identifier }
         }
+        let liveIDs = Set(live.map(\.id))
+        shownIDs.formIntersection(liveIDs)
+        closingIDs.formIntersection(liveIDs)
         let arrivals = inbox.update(live)
         trimIcons()
         for item in arrivals { received.send(item) }
+        scheduleArrivalCheck()
+    }
+
+    /// A new window replaces both the deadline and the identity of a pending
+    /// decision, including a focus query already running on the reader queue.
+    private func scheduleArrivalCheck(retryAfter: TimeInterval = 0) {
+        guard let check = inbox.arrivalCheck, heldCheck != check else { return }
+        heldWork?.cancel()
+        heldCheck = check
+        let requested = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == requested, self.heldCheck == check,
+                  let reader = self.reader else { return }
+            self.queue.async { [weak self] in
+                let checkedAt = ProcessInfo.processInfo.systemUptime
+                let focused = reader.centerWasFocused(since: check.openedAt)
+                DispatchQueue.main.async {
+                    guard let self, self.generation == requested, self.heldCheck == check else { return }
+                    self.heldWork = nil; self.heldCheck = nil
+                    if let arrivals = self.inbox.settleArrivals(check, centerFocused: focused, checkedAt: checkedAt) {
+                        self.trimIcons()
+                        for item in arrivals { self.received.send(item) }
+                        self.placeNative()
+                    }
+                    // Unknown focus keeps the batch pending, without a busy loop.
+                    self.scheduleArrivalCheck(retryAfter: 0.12)
+                }
+            }
+        }
+        heldWork = work
+        let delay = max(retryAfter, check.delay(at: ProcessInfo.processInfo.systemUptime))
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func trimIcons() {
-        let sources = Set(items.map { $0.content.app })
+        let retained = items + inbox.pendingItems
+        let sources = Set(retained.map { $0.content.app })
         appIcons = appIcons.filter { sources.contains($0.key) }
-        let ids = Set(items.map(\.id))
+        let ids = Set(retained.map(\.id))
         sourceApplications = sourceApplications.filter { ids.contains($0.key) }
     }
 
@@ -138,7 +231,61 @@ final class NotchNotificationService: ObservableObject {
         trimIcons()
     }
 
-    func closeNative(_ id: UUID) {
+    /// Empties the island's inbox only; Notification Center keeps its own.
+    /// An opening in flight still needs its message, so it waits for it.
+    func clearAll() {
+        guard openingID == nil else { return }
+        inbox.clear()
+        unavailableID = nil
+        trimIcons()
+    }
+
+    /// The island shows this banner, so its original can leave the screen.
+    func hideNative(_ id: UUID) {
+        guard monitoring, NotchNotificationSupport.dismissesNative(),
+              items.contains(where: { $0.id == id }) else { return }
+        guard NotchNotificationSupport.movesNativeWindow else {
+            if closingIDs.insert(id).inserted { closeNative(id) }
+            return
+        }
+        shownIDs.insert(id)
+        placeNative()
+    }
+
+    /// Runs once the current pass is over, when the island has already taken
+    /// or passed over every banner that just arrived.
+    private func placeNative() {
+        guard monitoring, !placing, hidesNative || !shownIDs.isEmpty else { return }
+        placing = true
+        let requested = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == requested else { return }
+            self.placing = false
+            guard let reader = self.reader else { return }
+            let replacesNative = NotchNotificationSupport.dismissesNative()
+            let shown = replacesNative ? self.shownIDs : []
+            let held = replacesNative ? Set(self.inbox.pendingItems.map(\.id)) : []
+            // Counted as hidden while the move is on its way, so stopping waits for it.
+            self.hidesNative = self.hidesNative || !shown.isEmpty
+            self.queue.async { [weak self] in
+                let failed = reader.hideNative(shown, holding: held)
+                let hidden = reader.hidesWindows
+                let retryDelay = reader.prehideRetryDelay
+                DispatchQueue.main.async {
+                    guard let self, self.generation == requested else { return }
+                    self.hidesNative = hidden
+                    self.scheduleNativeRestore(after: retryDelay)
+                    // Closed instead, so later passes do not move its window again.
+                    self.shownIDs.subtract(failed)
+                    for id in failed where self.closingIDs.insert(id).inserted { self.closeNative(id) }
+                }
+            }
+        }
+    }
+
+    /// Where a window cannot be moved, the original is closed instead after
+    /// a short grace for its sound.
+    private func closeNative(_ id: UUID) {
         guard monitoring, NotchNotificationSupport.dismissesNative(),
               items.contains(where: { $0.id == id }) else { return }
         let requested = generation
@@ -185,9 +332,15 @@ final class NotchNotificationService: ObservableObject {
     }
 
     private func detach() {
+        // Nothing may stay out of sight once mirroring stops, quitting included.
+        // Cancelling first ends a read in flight at its next step, and the wait
+        // still covers a move on its way, even one a later pass just queued.
         cancellation.cancel()
+        heldWork?.cancel(); heldWork = nil; heldCheck = nil
+        reader?.restoreNativeSynchronously(on: queue)
         generation = UUID()
         pendingScan?.cancel(); pendingScan = nil
+        pendingNativeRestore?.cancel(); pendingNativeRestore = nil
         if let observer {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
             if let application {
@@ -196,6 +349,7 @@ final class NotchNotificationService: ObservableObject {
         }
         observer = nil; application = nil; pid = nil; reader = nil
         monitoring = false; reading = false; rescan = false; openingID = nil
+        shownIDs.removeAll(); closingIDs.removeAll(); placing = false; hidesNative = false
         appIcons.removeAll()
         sourceApplications.removeAll()
         unavailableID = nil

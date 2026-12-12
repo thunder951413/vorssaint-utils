@@ -38,7 +38,7 @@ struct AppHotkeysFeatureStrings {
 extension FeatureStrings {
     static func appHotkeys(_ language: AppLanguage) -> AppHotkeysFeatureStrings {
         switch language {
-        case .enUS: return .enUS
+        case .enUS, .sk, .uk: return .enUS
         case .ptBR: return .ptBR
         case .tr: return .tr
         case .ru: return .ru

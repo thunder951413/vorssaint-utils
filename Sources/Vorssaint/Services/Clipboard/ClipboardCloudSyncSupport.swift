@@ -67,7 +67,9 @@ enum YTCE2Cryptography {
 
     static func seal(_ clear: Data, passphrase: String) throws -> Data {
         var saltBytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes)
+        guard SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes) == errSecSuccess else {
+            throw CryptoError.keyDerivationFailed
+        }
         let salt = Data(saltBytes)
         let key = try deriveKey(passphrase: passphrase, salt: salt)
         let box = try AES.GCM.seal(clear, using: SymmetricKey(data: key))
@@ -153,5 +155,24 @@ final class WebDAVHrefParser: NSObject, XMLParserDelegate {
             values.append(current.trimmingCharacters(in: .whitespacesAndNewlines))
             reading = false
         }
+    }
+}
+
+// A WebDAV request suspends the actor. Only acknowledge the published prefix
+// of the live queue, never replace it with a snapshot taken before the request.
+enum CloudSyncProgress {
+    static func acknowledge<Event>(_ pending: inout [Event], through sequence: Int64,
+                                   by key: KeyPath<Event, Int64>) {
+        let end = pending.firstIndex { $0[keyPath: key] > sequence } ?? pending.endIndex
+        pending.removeFirst(end)
+    }
+
+    static func stage(_ sequence: Int64, from peer: String,
+                      in cursors: inout [String: Int64]) throws {
+        let previous = cursors[peer] ?? 0
+        guard previous < Int64.max, sequence == previous + 1 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        cursors[peer] = sequence
     }
 }

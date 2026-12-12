@@ -24,12 +24,91 @@ enum PreferencesFeatureTests {
                "unknown memory metric values fall back to used")
         suite.expect(SettingsBackupSupport.exportKeys().contains(DefaultsKey.monitorMemoryMetric),
                "monitor memory metric is included in settings backups")
+        suite.expect(!SettingsBackupSupport.exportKeys().contains(DefaultsKey.recorderSaveFolder),
+               "a chosen recording save folder is authority on one Mac and must not travel in a settings backup")
+        suite.expect(!SettingsBackupSupport.exportKeys().contains(DefaultsKey.screenshotSaveFolder),
+               "a chosen screenshot save folder is authority on one Mac and must not travel in a settings backup")
+        suite.expect(!SettingsBackupSupport.exportKeys().contains(DefaultsKey.musicBlockReplacementPath),
+               "a chosen replacement app bundle path is authority on one Mac and must not travel in a settings backup")
+        suite.expect(SettingsBackupSupport.exportKeys().contains(DefaultsKey.screenshotSaveSubfolder),
+               "a screenshot subfolder name is a pattern rather than a path, so it still follows settings backups")
+        suite.expect(!SettingsBackupSupport.exportKeys().contains(DefaultsKey.commandBarFileScopes)
+            && !SettingsBackupSupport.exportKeys().contains(DefaultsKey.whatsAppOrganizerDestinationPath)
+            && !SettingsBackupSupport.exportKeys().contains(DefaultsKey.notchDownloadsFolderBookmark)
+            && !SettingsBackupSupport.exportKeys().contains(DefaultsKey.wallpaperOwnBookmarks)
+            && !SettingsBackupSupport.exportKeys().contains(DefaultsKey.mediaImageWatermarkLogoPath),
+               "every chosen folder already excluded from backups stays excluded")
+        suite.expect(!SettingsBackupSupport.keysToClear(whenImporting: [:]).contains(DefaultsKey.recorderSaveFolder)
+            && !SettingsBackupSupport.keysToClear(whenImporting: [:]).contains(DefaultsKey.screenshotSaveFolder)
+            && !SettingsBackupSupport.keysToClear(whenImporting: [:]).contains(DefaultsKey.musicBlockReplacementPath),
+               "importing a backup never clears the Mac's own chosen save folders, because the clear set follows the export set")
         suite.expect(registeredDefaults[DefaultsKey.appearance] as? String == AppAppearance.system.rawValue,
                "the app follows the system appearance until the user picks a side")
         suite.expect(registeredDefaults[DefaultsKey.liquidGlassEnabled] as? Bool == false,
-               "liquid glass appearance is opt-in")
+               "liquid glass in other windows is opt-in")
+        suite.expect(registeredDefaults[DefaultsKey.notchLiquidGlassEnabled] as? Bool == false,
+               "liquid glass in Dynamic Island is opt-in")
         suite.expect(SettingsBackupSupport.exportKeys().contains(DefaultsKey.liquidGlassEnabled),
-               "liquid glass appearance follows settings backups")
+               "liquid glass in other windows follows settings backups")
+        suite.expect(SettingsBackupSupport.exportKeys().contains(DefaultsKey.notchLiquidGlassEnabled),
+               "liquid glass in Dynamic Island follows settings backups")
+        suite.expect(SettingsBackupSupport.keysToClear(whenImporting: [
+            DefaultsKey.notchEnabled: true
+        ]).contains(DefaultsKey.notchLiquidGlassEnabled)
+            && !SettingsBackupSupport.keysToClear(whenImporting: [:])
+                .contains(DefaultsKey.notchLiquidGlassEnabled),
+               "old backups with island settings can migrate their glass choice, while older backups keep the local choice")
+        let glassDomain = "vorss.tests.glass-migration.\(UUID().uuidString)"
+        let glassDefaults = UserDefaults(suiteName: glassDomain)!
+        defer { glassDefaults.removePersistentDomain(forName: glassDomain) }
+        Defaults.migrateLiquidGlassIsland(in: glassDefaults, domainName: glassDomain)
+        suite.expect(glassDefaults.persistentDomain(forName: glassDomain)?[
+            DefaultsKey.notchLiquidGlassEnabled] as? Bool == false,
+               "a new installation saves the island glass choice as off")
+        glassDefaults.set(true, forKey: DefaultsKey.liquidGlassEnabled)
+        Defaults.migrateLiquidGlassIsland(in: glassDefaults, domainName: glassDomain)
+        suite.expect(!glassDefaults.bool(forKey: DefaultsKey.notchLiquidGlassEnabled),
+               "turning on glass for other windows after the first launch leaves the island off")
+        glassDefaults.removeObject(forKey: DefaultsKey.notchLiquidGlassEnabled)
+        Defaults.migrateLiquidGlassIsland(in: glassDefaults, domainName: glassDomain)
+        suite.expect(glassDefaults.bool(forKey: DefaultsKey.notchLiquidGlassEnabled),
+               "an existing glass preference is copied to Dynamic Island")
+        glassDefaults.set(false, forKey: DefaultsKey.liquidGlassEnabled)
+        Defaults.migrateLiquidGlassIsland(in: glassDefaults, domainName: glassDomain)
+        suite.expect(glassDefaults.bool(forKey: DefaultsKey.notchLiquidGlassEnabled),
+               "changing other windows does not change an already migrated island")
+        glassDefaults.set(false, forKey: DefaultsKey.notchLiquidGlassEnabled)
+        glassDefaults.set(true, forKey: DefaultsKey.liquidGlassEnabled)
+        Defaults.migrateLiquidGlassIsland(in: glassDefaults, domainName: glassDomain)
+        suite.expect(!glassDefaults.bool(forKey: DefaultsKey.notchLiquidGlassEnabled),
+               "an explicit island choice survives later launches")
+        let companionDomain = "vorss.tests.companion-beta.\(UUID().uuidString)"
+        let companionDefaults = UserDefaults(suiteName: companionDomain)!
+        defer { companionDefaults.removePersistentDomain(forName: companionDomain) }
+        // Setup writes every feature's availability, the companion's as off.
+        companionDefaults.set(true, forKey: AppFeature.commandBar.availabilityKey)
+        companionDefaults.set(false, forKey: AppFeature.notchMascot.availabilityKey)
+        companionDefaults.set(false, forKey: AppFeature.notch.availabilityKey)
+        Defaults.installCompanionForBetaCommandBar(in: companionDefaults, isBeta: true)
+        let waitsForSetup = !companionDefaults.bool(forKey: AppFeature.notchMascot.availabilityKey)
+        companionDefaults.set(true, forKey: DefaultsKey.hasOnboarded)
+        Defaults.installCompanionForBetaCommandBar(in: companionDefaults, isBeta: false)
+        let stableUntouched = !companionDefaults.bool(forKey: AppFeature.notchMascot.availabilityKey)
+        Defaults.installCompanionForBetaCommandBar(in: companionDefaults, isBeta: true)
+        let noIsland = !companionDefaults.bool(forKey: AppFeature.notchMascot.availabilityKey)
+            && !companionDefaults.bool(forKey: DefaultsKey.notchMascotBetaInstalled)
+        companionDefaults.set(true, forKey: AppFeature.notch.availabilityKey)
+        Defaults.installCompanionForBetaCommandBar(in: companionDefaults, isBeta: true)
+        let installed = companionDefaults.bool(forKey: AppFeature.notchMascot.availabilityKey)
+            && companionDefaults.bool(forKey: DefaultsKey.notchMascotEnabled)
+        companionDefaults.set(false, forKey: AppFeature.notchMascot.availabilityKey)
+        Defaults.installCompanionForBetaCommandBar(in: companionDefaults, isBeta: true)
+        let keptOut = !companionDefaults.bool(forKey: AppFeature.notchMascot.availabilityKey)
+        companionDefaults.removeObject(forKey: DefaultsKey.notchMascotBetaInstalled)
+        companionDefaults.set(false, forKey: AppFeature.commandBar.availabilityKey)
+        let noCommandBar = !Defaults.installsCompanionForBeta(in: companionDefaults, isBeta: true)
+        suite.expect(waitsForSetup && stableUntouched && noIsland && installed && keptOut && noCommandBar,
+                     "a beta installs the companion once for Command Bar users with the island after setup, even over setup's off, and leaves it out once uninstalled")
         suite.expect(AppAppearance.sanitized(nil) == .system
                 && AppAppearance.sanitized("nonsense") == .system,
                "an unknown stored appearance falls back to the system one")
@@ -51,6 +130,16 @@ enum PreferencesFeatureTests {
                "external-display Keep Awake is opt-in")
         suite.expect(registeredDefaults[DefaultsKey.keepAwakeConnectedToPower] as? Bool == false,
                "power-connected Keep Awake is opt-in")
+        suite.expect(registeredDefaults[DefaultsKey.keepAwakePowerDisconnectDelay] as? Int == 0,
+               "power-connected Keep Awake ends without delay by default")
+        suite.expect(SettingsBackupSupport.exportKeys().contains(DefaultsKey.keepAwakePowerDisconnectDelay),
+               "the power disconnect delay follows settings backups")
+        suite.expect(Defaults.sanitizedKeepAwakePowerDisconnectDelay(15) == 15
+                && Defaults.sanitizedKeepAwakePowerDisconnectDelay(60) == 60
+                && Defaults.sanitizedKeepAwakePowerDisconnectDelay(-5) == 0
+                && Defaults.sanitizedKeepAwakePowerDisconnectDelay(7) == 0
+                && Defaults.sanitizedKeepAwakePowerDisconnectDelay(65) == 0,
+               "the power disconnect delay accepts only the offered five-second steps")
         suite.expect(registeredDefaults[DefaultsKey.keepAwakeRunningApps] as? Bool == false,
                "running-apps Keep Awake is opt-in")
         suite.expect(registeredDefaults[DefaultsKey.keepAwakeRunningAppBundleIDs] as? [String] == [],
@@ -93,6 +182,27 @@ enum PreferencesFeatureTests {
                "invalid keep-awake active icon falls back to the Vorssaint glyph")
         suite.expect(KeepAwakeActiveIcon.eye.systemSymbolName == "eye.fill",
                "keep-awake eye option maps to its menu bar symbol")
+        suite.expect(registeredDefaults[DefaultsKey.menuBarIconSymbol] as? String == "",
+               "the menu bar shows the Vorssaint glyph until a symbol is chosen")
+        suite.expect(Defaults.sanitizedMenuBarIconSymbol("  bolt.fill\n") == "bolt.fill"
+                     && Defaults.sanitizedMenuBarIconSymbol(" ") == ""
+                     && Defaults.sanitizedMenuBarIconSymbol(nil) == "",
+               "a typed menu bar symbol name loses its surrounding spaces, and blank keeps the glyph")
+        suite.expect(SettingsBackupSupport.exportKeys().contains(DefaultsKey.menuBarIconSymbol),
+               "the chosen menu bar symbol follows settings backups")
+        let symbolExists: (String) -> Bool = { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil }
+        suite.expect(Defaults.menuBarIconSymbolToSave(typed: " bolt.fill ", opening: "", exists: symbolExists) == "bolt.fill"
+                     && Defaults.menuBarIconSymbolToSave(typed: "bolt.fil", opening: "star.fill", exists: symbolExists) == "star.fill"
+                     && Defaults.menuBarIconSymbolToSave(typed: "  ", opening: "star.fill", exists: symbolExists) == "",
+               "a typed menu bar symbol applies when this Mac has it, blank brings back the glyph, anything else keeps the opening icon")
+        let gallery = Defaults.menuBarIconGallery
+        suite.expect(gallery.count >= 30 && Set(gallery).count == gallery.count
+                     && gallery.allSatisfy { !$0.isEmpty && Defaults.sanitizedMenuBarIconSymbol($0) == $0 },
+               "the menu bar icon gallery offers many distinct symbol names")
+        suite.expect(gallery.allSatisfy(symbolExists),
+               "every symbol in the menu bar icon gallery exists on this Mac")
+        suite.expect(KeepAwakeActiveIcon.allCases.compactMap(\.systemSymbolName).allSatisfy { !gallery.contains($0) },
+               "the menu bar icon gallery leaves out Keep Awake's symbols, so an active session still stands out")
         suite.expect(!KeepAwakeAutomationSupport.hasExternalDisplay(builtInFlags: []),
                "no online display does not count as an external display")
         suite.expect(!KeepAwakeAutomationSupport.hasExternalDisplay(builtInFlags: [true]),
@@ -214,6 +324,16 @@ enum PreferencesFeatureTests {
         let matchModeWidth = 308.0 - 20 - 19 - 22
         for language in AppLanguage.allCases {
             let strings = FeatureStrings.keepAwakeAutomation(language)
+            suite.expect(strings.activeStatus(for: [], waitingForPower: true) == strings.waitingForPower
+                   && strings.activeStatus(for: [.externalDisplay], waitingForPower: true) == strings.waitingForPower
+                   && strings.activeStatus(for: [.externalDisplay], waitingForPower: false) == strings.externalDisplayActive
+                   && strings.activeStatus(for: [], waitingForPower: false) == strings.automationActive,
+                   "\(language.rawValue): only a session waiting for power shows the waiting message")
+            if language != .enUS {
+                suite.expect(strings.powerDisconnectDelay != KeepAwakeAutomationStrings.enUS.powerDisconnectDelay
+                       && strings.waitingForPower != KeepAwakeAutomationStrings.enUS.waitingForPower,
+                       "\(language.rawValue): the power disconnect delay and waiting message are translated")
+            }
             let control = NSSegmentedControl(labels: [strings.matchAny, strings.matchAll],
                                              trackingMode: .selectOne, target: nil, action: nil)
             control.controlSize = .small

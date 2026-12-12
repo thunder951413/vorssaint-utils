@@ -96,6 +96,8 @@ final class RadialMenuService: ObservableObject {
     // MARK: - Lifecycle
 
     func syncWithPreferences() {
+        // The trackpad tap is recognized by the middle click's contact reader.
+        defer { MiddleClickService.shared.syncWithPreferences() }
         let defaults = UserDefaults.standard
         let enabled = AppFeature.radialMenu.isAvailable
             && defaults.bool(forKey: DefaultsKey.radialMenuEnabled)
@@ -190,7 +192,7 @@ final class RadialMenuService: ObservableObject {
         guard mouseTap == nil else { return }
         let mask = (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
             | (CGEventMask(1) << CGEventType.otherMouseUp.rawValue)
-        guard let tap = CGEvent.tapCreate(
+        guard let tap = MainHandledTap.create(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
@@ -205,7 +207,7 @@ final class RadialMenuService: ObservableObject {
         mouseTap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         mouseTapSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        MainHandledTap.serve(source)
         CGEvent.tapEnable(tap: tap, enable: true)
         if !isWatchingMouseButton { isWatchingMouseButton = true }
     }
@@ -213,11 +215,8 @@ final class RadialMenuService: ObservableObject {
     private func tearDownMouseTap() {
         if let mouseTap {
             CGEvent.tapEnable(tap: mouseTap, enable: false)
-            CFMachPortInvalidate(mouseTap)
         }
-        if let mouseTapSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), mouseTapSource, .commonModes)
-        }
+        MainHandledTap.retire(mouseTap, source: mouseTapSource)
         mouseTap = nil
         mouseTapSource = nil
         if isWatchingMouseButton { isWatchingMouseButton = false }
@@ -270,8 +269,8 @@ final class RadialMenuService: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // The source lives on the main run loop, so this already runs on
-        // main; acting synchronously keeps a quick click ordered (the down
+        // The handler of this tap already runs on the main thread, so
+        // acting synchronously keeps a quick click ordered (the down
         // opens the wheel before its own up arrives). The claimed button is
         // the wheel's alone: both halves of every click are consumed, so the
         // app under the pointer never sees half a gesture (the Settings
@@ -317,6 +316,23 @@ final class RadialMenuService: ObservableObject {
             endSession()
         }
         beginSession(for: profile, hold: true)
+    }
+
+    /// A four-finger tap: opens the wheel that claims it as a sticky session,
+    /// or closes it, like a second press of its shortcut.
+    func toggleFromTrackpad() {
+        let defaults = UserDefaults.standard
+        guard AppFeature.radialMenu.isAvailable,
+              defaults.bool(forKey: DefaultsKey.radialMenuEnabled),
+              let profile = RadialMenuSupport.decodeProfiles(
+                  defaults.data(forKey: DefaultsKey.radialMenuProfiles), defaults: defaults
+              ).first(where: \.trackpadTap) else { return }
+        if sessionActive {
+            let sameWheel = activeProfile?.id == profile.id
+            endSession()
+            if sameWheel { return }
+        }
+        beginSession(for: profile, hold: false)
     }
 
     /// The Settings page's try-it button: a sticky session with the saved
@@ -460,7 +476,8 @@ final class RadialMenuService: ObservableObject {
         items.compactMap { item in
             var item = item
             if let tool = item.tool, !tool.isRunnable() { return nil }
-            if item.kind == .quickToggle, !AppFeature.quickToggles.isAvailable { return nil }
+            if item.kind == .quickToggle,
+               !(item.quickToggle?.feature ?? .quickToggles).isAvailable { return nil }
             if item.kind == .windowLayout, !AppFeature.windowLayout.isAvailable { return nil }
             if item.kind == .submenu {
                 item.children = availableItems(item.children)
@@ -572,12 +589,13 @@ final class RadialMenuService: ObservableObject {
             return event
         }) { eventMonitors.append(monitor) }
 
-        let moves: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
-        if let monitor = NSEvent.addLocalMonitorForEvents(matching: moves, handler: { [weak self] event in
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: RadialMenuSupport.sessionMoveMask,
+                                                          handler: { [weak self] event in
             self?.pointerMoved()
             return event
         }) { eventMonitors.append(monitor) }
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: moves, handler: { [weak self] _ in
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: RadialMenuSupport.sessionMoveMask,
+                                                           handler: { [weak self] _ in
             self?.pointerMoved()
         }) { eventMonitors.append(monitor) }
 
@@ -776,12 +794,13 @@ final class RadialMenuService: ObservableObject {
     }
 
     private func run(_ action: RadialMenuQuickToggle) {
-        guard AppFeature.quickToggles.isAvailable else { return }
+        guard action.feature.isAvailable else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             let toggles = QuickTogglesService.shared
             switch action {
             case .darkMode: toggles.toggleDarkMode()
             case .emptyTrash: toggles.emptyTrash()
+            case .quitAllApps: toggles.showQuitApps()
             case .ejectDisks: toggles.ejectAllDisks()
             case .hiddenFiles: toggles.toggleHiddenFiles()
             case .desktopIcons: toggles.toggleDesktopIcons()
@@ -878,7 +897,7 @@ final class RadialMenuService: ObservableObject {
 
     /// Borderless panels refuse key status by default, and the wheel wants it
     /// for Esc, arrows, digits and the hold-release detection.
-    private final class KeyableWheelPanel: NSPanel {
+    private final class KeyableWheelPanel: OverlayPanel {
         override var canBecomeKey: Bool { true }
     }
 

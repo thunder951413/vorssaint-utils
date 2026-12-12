@@ -9,15 +9,152 @@ enum NotchActivityTests {
     static func run(_ suite: TestSuite) {
         timerContracts(suite)
         alertContracts(suite)
+        lowBatteryContracts(suite)
         pomodoroContracts(suite)
         stopwatchContracts(suite)
         modePickerContracts(suite)
         rulerContracts(suite)
         compactTimerContracts(suite)
         compactMarginContracts(suite)
+        compactDownloadContracts(suite)
+        keepAwakeContracts(suite)
         accessoryContracts(suite)
+        NotchAccessoryConnectionTests.run(suite)
         PeripheralBatteryLifecycleTests.run(suite)
         gateContracts(suite)
+    }
+
+    /// Keep Awake as an activity: off until turned on, gated like the others,
+    /// last in the automatic order, and read in whole minutes like a timer.
+    private static func keepAwakeContracts(_ suite: TestSuite) {
+        let domain = "com.vorssaint.tests.notch-keep-awake"
+        let defaults = UserDefaults(suiteName: domain)!
+        defaults.removePersistentDomain(forName: domain)
+        defer { defaults.removePersistentDomain(forName: domain) }
+        for (key, value) in Defaults.registeredDefaults where key.hasPrefix("notch") { defaults.set(value, forKey: key) }
+        for (key, value) in AppFeature.availabilityDefaults { defaults.set(value, forKey: key) }
+        defaults.set(true, forKey: DefaultsKey.notchEnabled)
+        defaults.set(true, forKey: AppFeature.keepAwake.availabilityKey)
+        suite.expect(!NotchKeepAwakeSupport.showsActivity(in: defaults),
+                     "Keep Awake stays out of the closed island until it is turned on")
+        defaults.set(true, forKey: DefaultsKey.notchKeepAwakeActivity)
+        suite.expect(NotchKeepAwakeSupport.showsActivity(in: defaults), "the activity follows its own switch")
+        defaults.set(false, forKey: AppFeature.keepAwake.availabilityKey)
+        suite.expect(!NotchKeepAwakeSupport.showsActivity(in: defaults),
+                     "removing Keep Awake from the hub removes its activity")
+        defaults.set(true, forKey: AppFeature.keepAwake.availabilityKey)
+        defaults.set(false, forKey: DefaultsKey.notchEnabled)
+        suite.expect(!NotchKeepAwakeSupport.showsActivity(in: defaults), "the island's master switch gates it too")
+        suite.expect(SettingsBackupSupport.exportKeys().contains(DefaultsKey.notchKeepAwakeActivity),
+                     "the switch travels in settings backup")
+
+        suite.expect(NotchSupport.compactActivity(timer: false, downloads: false, music: true, keepAwake: true) == .music
+                     && NotchSupport.compactActivity(timer: false, downloads: false, calendar: true,
+                                                     music: false, keepAwake: true) == .calendar
+                     && NotchSupport.compactActivity(timer: false, downloads: false, music: false, keepAwake: true) == .keepAwake,
+                     "a session that can run all day yields to every other activity")
+        suite.expect(NotchCompactActivity.keepAwake.module == .controls
+                     && NotchCompactActivity.keepAwake.symbol == NotchControlItem.keepAwake.symbol,
+                     "the activity opens Controls, where the Keep Awake tile is, and shows the tile's mark")
+
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let locale = Locale(identifier: "en_US")
+        func text(_ seconds: TimeInterval) -> String {
+            NotchKeepAwakeSupport.compactText(until: now.addingTimeInterval(seconds), now: now, locale: locale)
+        }
+        suite.expect(text(30 * 60) == "30m" && text(30 * 60 - 0.5) == "30m" && text(29 * 60 + 1) == "30m"
+                     && text(29 * 60) == "29m",
+                     "a new half-hour session reads 30m until a whole minute has passed")
+        suite.expect(text(60 * 60) == "1h00" && text(61 * 60) == "1h01" && text(8 * 3600) == "8h00"
+                     && text(26 * 3600 + 5 * 60) == "26h05",
+                     "hours read as the timer's do, past the timer's three hours")
+        suite.expect(text(59 * 60) == "59m" && text(1) == "1m" && text(0) == "1m" && text(-30) == "1m",
+                     "the last minute, and an end the session has not reached yet, still read one minute")
+        for seconds: TimeInterval in [1, 59.5, 60, 61, 1799.5, 3600, 3601, 28_800] {
+            let end = now.addingTimeInterval(seconds)
+            let start = NotchKeepAwakeSupport.tickStart(until: end, now: now)
+            let next = start.addingTimeInterval(60)
+            let minutes = NotchKeepAwakeSupport.minutesLeft(until: end, now: now)
+            suite.expect(start <= now && next > now
+                         && NotchKeepAwakeSupport.minutesLeft(until: end, now: next.addingTimeInterval(-0.001)) == minutes
+                         && NotchKeepAwakeSupport.minutesLeft(until: end, now: next) == max(1, minutes - 1),
+                         "the minute clock wakes when the reading changes, \(seconds) seconds before the end")
+        }
+
+        let screen = CGRect(x: 0, y: 0, width: 1470, height: 956)
+        for barHeight: CGFloat in [22, 24, 32, 40] {
+            for notched in [false, true] {
+                let original = NotchGeometry(screen: screen, safeAreaTop: notched ? 32 : 0,
+                                             cameraWidth: notched ? 180 : 0, menuBarHeight: barHeight,
+                                             compactSideRoom: 200)
+                for end in [nil, now.addingTimeInterval(45 * 60), now.addingTimeInterval(26 * 3600)] {
+                    let wing = NotchKeepAwakeSupport.stripWing(until: end, now: now, locale: locale, in: original)
+                    let compact = original.compactTimerGeometry(showsDownloads: false, wing: wing)
+                    suite.expect(!compact.compactActivityUsesFooter
+                                 && compact.compactActivityWingWidth >= min(wing, NotchTimerSupport.stripWingRange.upperBound)
+                                 && compact.compactActivityWingWidth >= 42,
+                                 "the cup and the time left keep readable wings beside the camera")
+                }
+            }
+        }
+    }
+
+    private static func lowBatteryContracts(_ suite: TestSuite) {
+        let keys = [DefaultsKey.notchLowBatteryTint, DefaultsKey.notchLowBatteryThreshold, DefaultsKey.notchLowBatteryEarly,
+                    DefaultsKey.notchLowBatteryEarlyThreshold, DefaultsKey.notchLowBatteryMenuBar]
+        suite.expect(Defaults.registeredDefaults[DefaultsKey.notchLowBatteryTint] as? Bool == false
+               && Defaults.registeredDefaults[DefaultsKey.notchLowBatteryThreshold] as? Int == 10
+               && Defaults.registeredDefaults[DefaultsKey.notchLowBatteryEarly] as? Bool == false
+               && Defaults.registeredDefaults[DefaultsKey.notchLowBatteryEarlyThreshold] as? Int == 20
+               && Defaults.registeredDefaults[DefaultsKey.notchLowBatteryMenuBar] as? Bool == true
+               && SettingsBackupSupport.exportKeys().isSuperset(of: keys),
+               "the low battery warning starts off at 10%, amber at 20%, and travels with settings backups")
+        func warning(_ percent: Int?, plugged: Bool = false, tint: Bool = true, threshold: Int = 10,
+                     early: Bool = false, earlyThreshold: Int = 20) -> BatteryWarning {
+            NotchSupport.batteryWarning(percent: percent, externalConnected: plugged, tint: tint, threshold: threshold,
+                                        early: early, earlyThreshold: earlyThreshold)
+        }
+        suite.expect(warning(10) == .low && warning(3) == .low && warning(11) == .none,
+                     "the charge turns red at or below the chosen level")
+        suite.expect(warning(5, tint: false) == .none && warning(15, tint: false, early: true) == .none,
+                     "the charge keeps its color while the setting is off")
+        suite.expect(warning(5, plugged: true) == .none && warning(15, plugged: true, early: true) == .none,
+                     "a Mac on power never shows a warning")
+        suite.expect(warning(nil) == .none, "an unknown charge is never shown as low")
+        suite.expect(warning(25, threshold: 25) == .low && warning(26, threshold: 25) == .none, "the red level can be adjusted")
+        suite.expect(warning(1, threshold: 0) == .low && warning(2, threshold: 0) == .none
+                     && warning(99, threshold: 150) == .low && warning(100, threshold: 150) == .none,
+                     "a stored red level outside the offered range is clamped")
+        suite.expect(warning(20, early: true) == .early && warning(11, early: true) == .early
+                     && warning(10, early: true) == .low && warning(21, early: true) == .none,
+                     "the amber warning comes first and gives way to red")
+        suite.expect(warning(15) == .none, "the amber warning stays off until it is turned on")
+        suite.expect(warning(40, early: true, earlyThreshold: 40) == .early && warning(41, early: true, earlyThreshold: 40) == .none
+                     && warning(100, early: true, earlyThreshold: 150) == .early,
+                     "the amber level can be adjusted and is clamped")
+        suite.expect(NotchSupport.earlyBatteryThreshold(28, above: 26) == 28
+                     && NotchSupport.earlyBatteryThreshold(20, above: 26) == 27
+                     && NotchSupport.earlyBatteryThreshold(10, above: 5) == 10
+                     && NotchSupport.earlyBatteryThreshold(5, above: 99) == 100
+                     && NotchSupport.earlyBatteryThreshold(150, above: 10) == 100
+                     && NotchSupport.earlyBatteryThreshold(99, above: 150) == 100,
+                     "the amber level stays within its range and above the red level")
+        let domain = "com.vorssaint.tests.low-battery"
+        let defaults = UserDefaults(suiteName: domain)!
+        defaults.removePersistentDomain(forName: domain)
+        defer { defaults.removePersistentDomain(forName: domain) }
+        suite.expect(NotchSupport.batteryWarning(percent: 5, externalConnected: false, in: defaults) == .none,
+                     "missing preferences show no warning")
+        defaults.set(true, forKey: DefaultsKey.notchLowBatteryTint)
+        defaults.set(true, forKey: DefaultsKey.notchLowBatteryEarly)
+        suite.expect(NotchSupport.batteryWarning(percent: 10, externalConnected: false, in: defaults) == .low
+                     && NotchSupport.batteryWarning(percent: 20, externalConnected: false, in: defaults) == .early
+                     && NotchSupport.menuBarBatteryWarning(percent: 10, externalConnected: false, in: defaults) == .low,
+                     "stored preferences use the default levels and reach the menu bar")
+        defaults.set(false, forKey: DefaultsKey.notchLowBatteryMenuBar)
+        suite.expect(NotchSupport.menuBarBatteryWarning(percent: 10, externalConnected: false, in: defaults) == .none
+                     && NotchSupport.batteryWarning(percent: 10, externalConnected: false, in: defaults) == .low,
+                     "the menu bar can keep its usual color while the island warns")
     }
 
     private static func alertContracts(_ suite: TestSuite) {
@@ -34,6 +171,12 @@ enum NotchActivityTests {
         suite.expect(Defaults.registeredDefaults[DefaultsKey.notchTimerSoundEnabled] as? Bool == true
                && SettingsBackupSupport.exportKeys().contains(DefaultsKey.notchTimerSoundEnabled),
                "the sound preference is registered and included in settings backup")
+        suite.expect(Defaults.registeredDefaults[DefaultsKey.notchCoversMenus] as? Bool == true
+               && SettingsBackupSupport.exportKeys().contains(DefaultsKey.notchCoversMenus),
+               "compact activity stays visible by default and the preference travels with settings backups")
+        suite.expect(NotchSupport.coversMenus(in: defaults), "missing menu-cover preferences use the visible default")
+        defaults.set(false, forKey: DefaultsKey.notchCoversMenus)
+        suite.expect(!NotchSupport.coversMenus(in: defaults), "an explicit choice to leave menus uncovered is preserved")
         suite.expect(NotchTimerAlert.maximumDuration == .seconds(300), "an alarm is limited to five minutes")
         var sounds = 0, stops = 0
         var elapsed: Duration = .zero
@@ -114,6 +257,12 @@ enum NotchActivityTests {
         session.cancel()
         session.start(mode: .timer, minutes: Int.max, now: 0)
         suite.expect(session.duration == 10_800, "corrupt duration input stays within three hours")
+        suite.expect(NotchTimerSupport.timerMinutes(60) == 60 && NotchTimerSupport.timerMinutes(Int.max) == 180
+               && NotchTimerSupport.timerMinutes(Int.min) == 1,
+               "a remembered duration restored from a backup stays between a minute and three hours")
+        suite.expect(Defaults.registeredDefaults[DefaultsKey.notchTimerMinutes] as? Int == 15
+               && SettingsBackupSupport.exportKeys().contains(DefaultsKey.notchTimerMinutes),
+               "the timer's duration is registered and travels with settings backups")
         suite.expect(NotchTimerSupport.clockText(0.01) == "00:01" && NotchTimerSupport.clockText(-1) == "00:00"
                && NotchTimerSupport.clockText(.nan) == "00:00", "display rounds up and safely handles invalid remaining time")
         let clockCases: [(TimeInterval, String)] = [
@@ -125,6 +274,11 @@ enum NotchActivityTests {
             suite.expect(NotchTimerSupport.clockText(seconds) == expected,
                    "timer clocks show hours at the hour boundary while preserving seconds: \(seconds)")
         }
+        suite.expect(NotchTimerSupport.rollingValue("12:04", everySecond: false) == "12"
+               && NotchTimerSupport.rollingValue("1:02:03", everySecond: false) == "1:02"
+               && NotchTimerSupport.rollingValue("14m", everySecond: false) == "14m"
+               && NotchTimerSupport.rollingValue("12:04", everySecond: true) == "12:04",
+               "closed island clocks roll only above the seconds, open ones roll every second")
         let locale = Locale(identifier: "en_US")
         suite.expect(NotchTimerSupport.compactText(870, locale: locale) == "14m"
                && NotchTimerSupport.compactText(60, locale: locale) == "1m",
@@ -169,10 +323,10 @@ enum NotchActivityTests {
                 let setup = geometry.expandedSize(module: .timer)
                 let active = geometry.expandedSize(module: .timer, timerHasSession: true)
                 suite.expect(geometry.contentSize(for: setup).height
-                       == NotchLayout.timer(mode: .timer, hasSession: false, width: geometry.contentWidth, height: geometry.contentBudget)
-                       && geometry.contentSize(for: setup).height >= NotchLayout.timerTopRowHeight + NotchLayout.timerRowSpacing + NotchLayout.timerMinimumRulerHeight
-                       && geometry.contentSize(for: active).height >= 96 && active.height < setup.height,
-                       "timer setup has room for its mode row, ruler and start row; active controls use a shorter horizontal surface")
+                       == NotchLayout.timer(mode: .timer, hasSession: false, height: geometry.contentBudget)
+                       && geometry.contentSize(for: setup).height >= NotchLayout.timerMinimumRulerHeight
+                       && geometry.contentSize(for: active).height == NotchLayout.timerRulerHeight && active == setup,
+                       "timer setup has room for its ruler and clock, the modes and Start being in the top row; starting it keeps the island's size")
                 suite.expect(screen.contains(geometry.frame(for: setup)) && screen.contains(geometry.frame(for: active))
                        && geometry.frame(for: setup).maxY == geometry.frame(for: active).maxY,
                        "starting a timer preserves the screen's top edge and keeps both sizes on screen")
@@ -278,10 +432,10 @@ enum NotchActivityTests {
         let setup = geometry.expandedSize(module: .timer, timerMode: .pomodoro)
         let active = geometry.expandedSize(module: .timer, timerHasSession: true, timerMode: .pomodoro)
         suite.expect(geometry.contentSize(for: setup).height
-               == NotchLayout.timer(mode: .pomodoro, hasSession: false, width: geometry.contentWidth, height: geometry.contentBudget)
+               == NotchLayout.timer(mode: .pomodoro, hasSession: false, height: geometry.contentBudget)
                && geometry.contentSize(for: setup).height <= geometry.contentBudget
-               && geometry.contentSize(for: active).height >= 118,
-               "the Pomodoro setup fits the strip with its readouts under the ruler, and the progress row keeps its own budget")
+               && geometry.contentSize(for: active).height == NotchLayout.timerRulerHeight && active.height < setup.height,
+               "the Pomodoro setup fits the strip with its readouts under the ruler; running, its progress is in the top row and the island shortens")
     }
 
     private static func stopwatchContracts(_ suite: TestSuite) {
@@ -407,7 +561,7 @@ enum NotchActivityTests {
             let setup = geometry.expandedSize(module: .timer, timerMode: .stopwatch)
             let active = geometry.expandedSize(module: .timer, timerHasSession: true, timerMode: .stopwatch)
             suite.expect(geometry.contentSize(for: setup).height
-                   == NotchLayout.timer(mode: .stopwatch, hasSession: false, width: geometry.contentWidth, height: geometry.contentBudget)
+                   == NotchLayout.timer(mode: .stopwatch, hasSession: false, height: geometry.contentBudget)
                    && setup.height == geometry.expandedSize(module: .timer).height,
                    "the stopwatch keeps its clock in the countdown's ruler row, so switching between them never resizes the island")
             suite.expect(active == geometry.expandedSize(module: .timer, timerHasSession: true),
@@ -415,30 +569,94 @@ enum NotchActivityTests {
         }
     }
 
-    /// The mode row sizes each label to its word. Its contract is that the
-    /// three translated modes fit the narrowest island, with a legacy scroll bar.
+    /// The modes and Start sit in the island's top row, on a page no wider
+    /// than its ruler and clock need. Beside the camera the modes' menu
+    /// takes one side and Start the other; the menu's name may narrow, never
+    /// lose letters, and where the sections button leaves its side too
+    /// little for a name the menu shows the mode's glyph. A full row of the
+    /// page's own width holds the sections button, the whole name and
+    /// Start, in every language.
     private static func modePickerContracts(_ suite: TestSuite) {
         let layout = NotchTimerSupport.ModePicker.self
         let font = NSFont.systemFont(ofSize: layout.labelSize, weight: .medium)
-        let geometry = NotchGeometry(screen: CGRect(x: 0, y: 0, width: 1470, height: 956), safeAreaTop: 32,
-                                     cameraWidth: 180, layout: .custom, customWidth: NotchSize.widthRange.lowerBound,
-                                     customHeight: NotchSize.heightRange.lowerBound)
-        let available = geometry.contentSize(for: geometry.expandedSize(module: .timer)).width
-            - NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
-        suite.expect(layout.height > layout.labelSize + 2 && layout.labelPadding > 0,
-               "every mode label keeps room for its underline and around its text")
+        let button = NotchBand.sectionsButtonRoom
+        let chevron = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold))?.size.width ?? 0
+        let glyph = ["timer", "stopwatch"].compactMap {
+            NSImage(systemSymbolName: $0, accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: layout.labelSize, weight: .medium))?.size.width
+        }.max() ?? 0
+        let glyphMenu = glyph + layout.menuSpacing + chevron + layout.labelPadding * 2
+        // The timer's page as the island opens it, in a display's own size
+        // or a capsule without a camera.
+        func page(camera: CGFloat, _ size: NotchSize, custom: Double = NotchSize.defaultWidth,
+                  sectionsButton: Bool) -> NotchGeometry {
+            NotchGeometry(screen: CGRect(x: 0, y: 0, width: 1710, height: 1112), safeAreaTop: camera > 0 ? 32 : 0,
+                          cameraWidth: camera, layout: size, customWidth: custom, silhouette: camera > 0 ? .notch : .capsule)
+                .page(.timer, controls: [], sectionsButton: sectionsButton)
+        }
+        func band(_ geometry: NotchGeometry) -> NotchBand { NotchBand(geometry: geometry, contentWidth: geometry.contentWidth) }
+        let compact = page(camera: 180, .compact, sectionsButton: false)
+        let wrapped: CGFloat = max(NotchLayout.timerContentWidth, 180 + compact.pageBandSide * 2)
+        suite.expect(band(compact).besideCamera && compact.pageContentWidth == NotchLayout.timerContentWidth
+               && compact.contentWidth == wrapped
+               && band(compact).side == compact.pageBandSide - NotchBand.cameraClearance
+               && chevron > 0 && glyph > 0,
+               "the timer's row wraps a 180-point camera on a page no wider than its own: \(band(compact).side)")
+        suite.expect(layout.height > layout.labelSize + 2 && layout.labelPadding > 0
+               && NotchLayout.timerStartHeight == 28,
+               "every mode label keeps room for its underline and around its text, and Start is as tall as the row's buttons")
+        var sizes: [(NotchSize, Double)] = [(.compact, NotchSize.defaultWidth), (.spacious, NotchSize.defaultWidth)]
+        sizes += stride(from: NotchSize.widthRange.lowerBound, through: NotchSize.widthRange.upperBound, by: 20).map { (.custom, $0) }
+        let cameras: [CGFloat] = [0, 156, 170, 180, 185, 190, 200, 208, 210, 224]
         for language in AppLanguage.allCases {
             let text = FeatureStrings.notchActivities(language)
             let labels = [text.timer, text.pomodoro, text.stopwatch]
             suite.expect(Set(labels).count == 3 && labels.allSatisfy { !$0.isEmpty },
                    "each mode has its own name: \(language)")
-            let width = labels.reduce(0) { $0 + ($1 as NSString).size(withAttributes: [.font: font]).width + layout.labelPadding * 2 }
-                + layout.spacing * CGFloat(labels.count - 1)
-            suite.expect(width <= available, "the three modes fit the narrowest island in \(language): \(Int(width)) of \(Int(available))")
+            let widths = labels.map { ($0 as NSString).size(withAttributes: [.font: font]).width }
+            let named = (widths.max() ?? 0) + layout.menuSpacing + chevron + layout.labelPadding * 2
+            let narrowed = (widths.max() ?? 0) * layout.menuMinimumScale + layout.menuSpacing + chevron + layout.labelPadding * 2
             let startFont = NSFont.systemFont(ofSize: NotchTimerSupport.StartButton.labelSize, weight: .semibold)
             let start = (text.start as NSString).size(withAttributes: [.font: startFont]).width + NotchTimerSupport.StartButton.padding * 2
-            suite.expect(width + 12 + start <= NotchLayout.timerWideWidth,
-                   "Start sits beside the mode row from the wide layout's width on in \(language): \(Int(width + 12 + start)) of \(Int(NotchLayout.timerWideWidth))")
+            var floating = true, spacious = true, shown = true, starts = true, rows = true
+            var narrowest = CGFloat.infinity
+            for camera in cameras {
+                for (size, custom) in sizes {
+                    for sectionsButton in [false, true] {
+                        let geometry = page(camera: camera, size, custom: custom, sectionsButton: sectionsButton)
+                        let row = band(geometry)
+                        guard row.besideCamera else {
+                            // Across the top the marks give way before the name narrows.
+                            rows = rows && (sectionsButton ? button : 0) + named + 12 + start <= row.side
+                            continue
+                        }
+                        // What the menu's side keeps past the button, as the row draws it.
+                        let room = row.side - (sectionsButton ? button : 0)
+                        let fits = layout.menuNamesFit(labels, in: row.leadingRoom)
+                        shown = shown && (fits ? narrowed <= room : glyphMenu <= room)
+                        starts = starts && start <= row.side
+                        if !sectionsButton {
+                            // With the floating button the menu always names the mode.
+                            floating = floating && fits
+                            narrowest = min(narrowest, room)
+                        } else if size == .spacious {
+                            // The preset most islands use keeps the name's room past the button.
+                            spacious = spacious && fits
+                                && room == band(page(camera: camera, size, sectionsButton: false)).side
+                        }
+                    }
+                }
+            }
+            suite.expect(floating,
+                   "every mode's name names the menu beside the camera in \(language), down to \(Int(narrowest)) points")
+            suite.expect(spacious,
+                   "past the sections button the spacious island keeps the name's room beside every camera in \(language)")
+            suite.expect(shown,
+                   "the menu's name never narrows past its minimum, and where it would the mode's glyph fits instead, in \(language): \(Int(narrowed))")
+            suite.expect(starts, "Start fits its side beside every camera in \(language): \(Int(start))")
+            suite.expect(rows,
+                   "a full top row holds the sections button, the whole name and Start in \(language): \(Int(button + named + 12 + start))")
         }
         suite.expect(NotchPomodoroOption.focus.range == 1...180
                      && NotchPomodoroOption.shortBreak.range == 1...60
@@ -463,8 +681,33 @@ enum NotchActivityTests {
         }
         for minute in [1, 15, 90, 180] {
             suite.expect(NotchTimerRulerScale.offset(of: minute, selected: minute) == 0,
-                   "the chosen minute stays under the center pointer, including the initial value and both endpoints")
+                   "the chosen minute stays under the pointer, including the initial value and both endpoints")
         }
+        for width in [96.0, 180, 300, 560] {
+            var filled = true
+            var selectedVisible = true
+            var clicksMatch = true
+            for selected in 1...180 {
+                let pointer = NotchTimerRulerScale.selectionX(selected: selected, width: width)
+                let first = pointer + NotchTimerRulerScale.offset(of: 1, selected: selected)
+                let last = pointer + NotchTimerRulerScale.offset(of: 180, selected: selected)
+                filled = filled && first <= 24 && last >= width - 24
+                selectedVisible = selectedVisible && pointer >= 24 && pointer <= width - 24
+                for minute in 1...180 {
+                    let x = pointer + NotchTimerRulerScale.offset(of: minute, selected: selected)
+                    guard (0...width).contains(x) else { continue }
+                    let clicked = NotchTimerRulerScale.moving(Double(selected), by: -(x - pointer))
+                    clicksMatch = clicksMatch && NotchTimerRulerScale.minute(clicked) == minute
+                }
+            }
+            suite.expect(filled, "the timer ruler fills its width near both limits without an empty half at \(width) points")
+            suite.expect(selectedVisible, "every selected minute stays visible with room for its label at \(width) points")
+            suite.expect(clicksMatch, "visible ruler ticks select their own minute even when the pointer leaves the center at \(width) points")
+        }
+        suite.expect(NotchTimerRulerScale.selectionX(selected: 5, width: 300) == 80
+               && NotchTimerRulerScale.selectionX(selected: 90, width: 300) == 150
+               && NotchTimerRulerScale.selectionX(selected: 180, width: 300) == 276,
+               "short durations start near the leading edge, middle durations stay centered and the maximum reaches the trailing edge")
         suite.expect(NotchTimerRulerScale.minute(NotchTimerRulerScale.moving(15, by: 14)) == 14
                && NotchTimerRulerScale.minute(NotchTimerRulerScale.moving(15, by: -14)) == 16,
                "dragging the ruler by one tick changes one minute in the matching direction")
@@ -490,6 +733,24 @@ enum NotchActivityTests {
     }
 
     private static func compactTimerContracts(_ suite: TestSuite) {
+        func companions(of primary: NotchCompactActivity, timer: Bool = true, running: Bool = true,
+                        calendar: Bool = true) -> [NotchCompactActivity] {
+            NotchSupport.compactCompanions(of: primary, timer: timer, running: running, downloads: true, agents: true,
+                                           calendar: calendar, music: true)
+        }
+        suite.expect(companions(of: .timer) == [.downloads, .agents, .calendar, .music],
+                     "a running timer offers every supported pair instead of silently choosing one")
+        suite.expect(companions(of: .timer, running: false) == [.downloads],
+                     "a paused or finished timer keeps its status mark beside agents, an event or music")
+        suite.expect(companions(of: .timer, timer: false).isEmpty && companions(of: .calendar, calendar: false).isEmpty,
+                     "an activity that is not showing offers no pair")
+        suite.expect(companions(of: .calendar, running: false) == [.downloads, .agents, .music],
+                     "an event's clock keeps its side beside a download, agents or music, whatever the timer does")
+        suite.expect([NotchCompactActivity.downloads, .agents, .music].allSatisfy { companions(of: $0).isEmpty },
+                     "downloads, agents and music need both wings and cannot lead a pair")
+        suite.expect(NotchActivityCombination(primary: .calendar, companion: .music).title(.enUS) == "Music + Calendar"
+                     && NotchActivityCombination(primary: .timer, companion: .calendar).title(.enUS) == "Calendar + Timer",
+                     "a pair is named in the order the island shows it, the companion left of the camera first")
         let screen = CGRect(x: 0, y: 0, width: 1470, height: 956)
         for barHeight: CGFloat in [16, 22, 24, 32, 40, 64] {
             for notched in [false, true] {
@@ -500,13 +761,17 @@ enum NotchActivityTests {
                                                      menuBarHeight: barHeight, compactSideRoom: room)
                         for downloads in [false, true] {
                             let compact = original.compactTimerGeometry(showsDownloads: downloads)
-                            if room.isFinite && room >= 72 {
+                            if room.isFinite && room >= 64 {
                                 suite.expect(!compact.compactActivityUsesFooter
-                                       && compact.compactActivityWingWidth == min(room, downloads ? 80 : 72).rounded(.down),
+                                       && compact.compactActivityWingWidth == min(room, downloads ? 80 : 64).rounded(.down),
                                        "timer wings keep their readable width around larger cameras, including simultaneous downloads")
                                 suite.expect(compact.compactActivityCameraGap == original.cameraWidth
-                                       && compact.compactActivityContentHeight == original.menuBarHeight,
-                                       "narrower timer wings still clear the camera and preserve the menu bar height")
+                                       && compact.compactActivityContentHeight == original.stripHeight,
+                                       "narrower timer wings still clear the camera and keep the cutout's height")
+                                let cover = compact.compactMusicArtworkSide
+                                suite.expect(compact.compactActivityEdgeInset(boxHeight: cover, radius: compact.compactMusicArtworkRadius)
+                                                + cover <= compact.compactActivityWingWidth,
+                                       "the playing track's cover fits the timer's left wing without touching its curve")
                             } else if notched {
                                 suite.expect(!compact.compactActivityUsesFooter && compact.compactActivityWingWidth == 0,
                                        "unavailable menu space retracts timer wings without drawing over adjacent menus")
@@ -523,7 +788,7 @@ enum NotchActivityTests {
                             let positioned = compact.frame(for: compact.compactActivitySize)
                             suite.expect(screen.contains(positioned), "compact timer placement stays within the screen")
                             if notched {
-                                suite.expect(positioned.maxY == screen.maxY && positioned.height == original.menuBarHeight
+                                suite.expect(positioned.maxY == screen.maxY && positioned.height == original.cameraHeight
                                        && compact.compactActivityTopPadding == 0,
                                        "timer and simultaneous downloads stay beside the camera through menu-space changes")
                             }
@@ -532,6 +797,15 @@ enum NotchActivityTests {
                 }
             }
         }
+        let roomy = NotchGeometry(screen: screen, safeAreaTop: 32, cameraWidth: 185, layout: .spacious,
+                                  compactSideRoom: 300)
+        suite.expect(roomy.compactTimerGeometry(showsDownloads: false, wing: 30).compactActivityWingWidth == 44
+                        && roomy.compactTimerGeometry(showsDownloads: false, wing: 30).compactActivitySize.width == 185 + 88,
+                     "a short reading beside the cover narrows the timer's wings, leaving no empty band at the ends")
+        suite.expect(roomy.compactTimerGeometry(showsDownloads: false, wing: 51.2).compactActivityWingWidth == 52
+                        && roomy.compactTimerGeometry(showsDownloads: false, wing: 300).compactActivityWingWidth == 64
+                        && roomy.compactTimerGeometry(showsDownloads: true, wing: 30).compactActivityWingWidth == 80,
+                     "timer wings take what the reading needs up to their old width; a download keeps its own")
     }
 
     /// Compact strips measure their margins from the silhouette rather than
@@ -589,6 +863,85 @@ enum NotchActivityTests {
         }
     }
 
+    /// A crowded menu keeps the short arrow and progress; a wider wing names
+    /// the file again without reserving the same width for every filename.
+    private static func compactDownloadContracts(_ suite: TestSuite) {
+        let screen = CGRect(x: 0, y: 0, width: 1470, height: 956)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NotchDownloadSupport.percentSize, weight: .medium)
+        for layout in NotchSize.allCases {
+            for barHeight: CGFloat in [24, 32, 37, 44] {
+                for room: CGFloat in [0, 30, 44, 50, 56, 72, 200, 600] {
+                    for notched in [true, false] {
+                        let geometry = NotchGeometry(screen: screen, safeAreaTop: notched ? 32 : 0,
+                                                     cameraWidth: notched ? 180 : 160, layout: layout,
+                                                     menuBarHeight: barHeight, compactSideRoom: room)
+                        let download = geometry.compactDownloadGeometry()
+                        let size = download.compactActivitySize
+                        if download.compactActivityUsesFooter {
+                            suite.expect(notched && room < 44 && size.width == geometry.cameraWidth,
+                                   "only a crowded physical camera still moves a download below it")
+                            continue
+                        }
+                        let wing = download.compactActivityWingWidth
+                        suite.expect(wing == (room >= 44 ? min(56, room) : 0)
+                               && size.width == download.cameraWidth + wing * 2 && size.height == geometry.stripHeight,
+                               "a download's wings hold its arrow and progress beside the camera, never the wide strip")
+                        guard wing > 0 else { continue }
+                        let iconSize = min(17, download.compactActivityContentHeight - NotchLayout.compactEdgeGap * 2)
+                        suite.expect(download.compactActivityEdgeInset(boxHeight: iconSize, radius: iconSize / 2) + iconSize <= wing,
+                               "the download arrow fits its wing past the curved edge")
+                        let inset = NotchDownloadSupport.percentInset(in: download)
+                        for language in AppLanguage.allCases {
+                            let reading = (1.0).formatted(NotchDownloadSupport.percentFormat(language)) as NSString
+                            suite.expect(wing - inset >= reading.size(withAttributes: [.font: font]).width
+                                            * NotchDownloadSupport.percentMinimumScale,
+                                   "a download reading its last percent keeps one whole line in every language")
+                        }
+                    }
+                }
+            }
+        }
+        let narrow = NotchGeometry(screen: screen, safeAreaTop: 32, cameraWidth: 180,
+                                   menuBarHeight: 32, compactSideRoom: 80)
+        suite.expect(NotchDownloadSupport.compactWing(for: "a.zip", in: narrow) == 56
+                     && !NotchDownloadSupport.showsCompactName(in: narrow.compactDownloadGeometry()),
+                     "crowded menus keep the short download indicator without a clipped file name")
+        let roomy = NotchGeometry(screen: screen, safeAreaTop: 32, cameraWidth: 180,
+                                  menuBarHeight: 32, compactSideRoom: 200)
+        let short = NotchDownloadSupport.compactWing(for: "a.zip", in: roomy)
+        let long = NotchDownloadSupport.compactWing(for: "a much longer download filename.zip", in: roomy)
+        suite.expect(short >= 64 && short < NotchDownloadSupport.compactNameWingThreshold
+                     && short < long && long <= 160
+                     && NotchDownloadSupport.compactWing(for: nil, in: roomy) == 56,
+                     "short filenames do not reserve an empty 94-point wing; long names have a cap")
+        for name in ["a.zip", "installer.dmg", "unknown-size.bin"] {
+            let wing = NotchDownloadSupport.compactWing(for: name, in: roomy)
+            let strip = roomy.compactDownloadGeometry(wing: wing)
+            let icon = min(17, strip.compactActivityContentHeight - NotchLayout.compactEdgeGap * 2)
+            let content = NSHostingView(rootView: HStack(spacing: 6) {
+                Image(systemName: "arrow.down.circle.fill").font(.system(size: icon))
+                Text(name).font(.system(size: 11, weight: .medium)).lineLimit(1)
+            }).fittingSize.width
+            suite.expect(strip.compactActivityEdgeInset(boxHeight: icon, radius: icon / 2) + content + 4 <= wing + 0.5,
+                         "the measured download wing holds the whole name \(name) beside its arrow")
+        }
+        for layout in [NotchSize.compact, .spacious] {
+            let wideMenu = NotchGeometry(screen: screen, safeAreaTop: 32, cameraWidth: 180,
+                                         layout: layout, menuBarHeight: 32, compactSideRoom: 200)
+            suite.expect(wideMenu.compactDownloadGeometry(wing: short).compactActivityWingWidth == short
+                         && wideMenu.compactDownloadGeometry(wing: long).compactActivityWingWidth == long,
+                         "the 440/520-point music preference does not stretch a download beyond its measured name")
+        }
+        for room in [CGFloat(94), 110, 160, 200] {
+            var constrained = roomy
+            constrained.compactSideRoom = room
+            let download = constrained.compactDownloadGeometry(wing: long)
+            suite.expect(download.compactActivityWingWidth == min(room, long)
+                         && NotchDownloadSupport.showsCompactName(in: download),
+                         "a download name fits within measured menu room once 94 points are available")
+        }
+    }
+
     private static func accessoryContracts(_ suite: TestSuite) {
         for (name, symbol) in [("airpods", "airpods"), ("AIRPODS PRO", "airpodspro"),
                                ("My airpods pro 2", "airpodspro"), ("airpods max", "airpodsmax"),
@@ -597,8 +950,31 @@ enum NotchActivityTests {
                    "recognized headset families use their native symbol, with generic audio as fallback")
         }
         suite.expect(NotchAccessorySupport.symbol(for: .keyboard, name: "Keyboard") == "keyboard"
-               && NotchAccessorySupport.symbol(for: .device, name: "Device") == "battery.25percent",
+               && NotchAccessorySupport.symbol(for: .device, name: "Device") == "dot.radiowaves.left.and.right"
+               && NotchAccessorySupport.symbol(for: .device, name: "Alex’s Magic Trackpad") == "rectangle.and.hand.point.up.left",
                "model-specific audio symbols preserve other accessory types")
+        for kind: PeripheralBatteryKind in [.audio, .keyboard, .mouse, .trackpad, .device] {
+            let symbol = NotchAccessorySupport.symbol(for: kind, name: "Device")
+            suite.expect(NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil,
+                         "accessory indicators use symbols available on this macOS version")
+        }
+        // A renamed accessory still announces its Bluetooth class of device.
+        for (major, minor, symbol) in [(UInt32(0x05), UInt32(0x25), "rectangle.and.hand.point.up.left"),
+                                       (0x05, 0x20, "computermouse"), (0x05, 0x10, "keyboard"),
+                                       (0x05, 0x30, "keyboard"), (0x05, 0x02, "gamecontroller"),
+                                       (0x05, 0x03, "av.remote"), (0x04, 0x06, "headphones"),
+                                       (0x04, 0x01, "headphones"), (0x04, 0x05, "hifispeaker"),
+                                       (0x04, 0x08, "car"), (0x07, 0x01, "applewatch"),
+                                       (0x06, 0x20, "printer"), (0x08, 0x04, "gamecontroller"),
+                                       (0x00, 0x00, "dot.radiowaves.left.and.right"),
+                                       (0x1F, 0x00, "dot.radiowaves.left.and.right")] {
+            let resolved = NotchAccessorySupport.symbol(name: "Kitchen", majorClass: major, minorClass: minor)
+            suite.expect(resolved == symbol && NSImage(systemSymbolName: resolved, accessibilityDescription: nil) != nil,
+                         "a renamed accessory takes its icon from its class of device (\(major), \(minor))")
+        }
+        suite.expect(NotchAccessorySupport.symbol(name: "Alex’s Magic Keyboard", majorClass: 0x05, minorClass: 0x25) == "keyboard"
+               && NotchAccessorySupport.symbol(name: "AirPods Pro", majorClass: 0x04, minorClass: 0x05) == "airpodspro",
+               "a name that says what the accessory is outranks its announced class")
         func device(_ percent: Int, id: String = "HID:1", name: String = "Keyboard") -> PeripheralBatteryDevice {
             PeripheralBatteryDevice(id: id, name: name, percent: percent, kind: .keyboard)
         }
@@ -616,6 +992,14 @@ enum NotchActivityTests {
                "invalid telemetry cannot masquerade as a recharge")
         _ = battery.consume([device(30)])
         suite.expect(battery.consume([device(10)]).count == 1, "a new discharge after actual recharge can warn again")
+        for major in [UInt32(0x01), 0x02, 0x03] {
+            suite.expect(!NotchAccessorySupport.announcesConnection(majorClass: major),
+                         "a phone, tablet, computer or access point linking up on its own is not announced (\(major))")
+        }
+        for major in [UInt32(0x00), 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x1F] {
+            suite.expect(NotchAccessorySupport.announcesConnection(majorClass: major),
+                         "accessories and devices without a declared class announce their connection (\(major))")
+        }
         var connections = NotchAccessoryConnectionState()
         connections.establishBaseline(["AA:01"])
         suite.expect(!connections.connected("AA:01"), "initially connected accessories do not replay connection banners")
@@ -634,12 +1018,50 @@ enum NotchActivityTests {
         for (key, value) in Defaults.registeredDefaults where key.hasPrefix("notch") { defaults.set(value, forKey: key) }
         for (key, value) in AppFeature.availabilityDefaults { defaults.set(value, forKey: key) }
         defaults.set(true, forKey: DefaultsKey.notchEnabled)
-        suite.expect(NotchTimerSupport.isEnabled(in: defaults) && !NotchCameraSupport.isEnabled(in: defaults)
-               && !NotchAccessorySupport.isEnabled(in: defaults), "on-demand timer is available by default while camera and accessory monitoring remain opt-in")
+        suite.expect(NotchTimerSupport.isEnabled(in: defaults) && NotchCameraSupport.isEnabled(in: defaults)
+               && NotchAccessorySupport.isEnabled(in: defaults), "installed timer, camera and accessory activity start enabled")
+        suite.expect(Defaults.registeredDefaults[DefaultsKey.notchHideTimerCountdown] as? Bool == false
+               && SettingsBackupSupport.exportKeys().contains(DefaultsKey.notchHideTimerCountdown),
+               "timer countdown visibility keeps its existing default and travels in settings backups")
+        var session = NotchTimerSession()
+        suite.expect(!NotchTimerSupport.showsActivity(session, in: defaults),
+               "only an active session contributes a visible timer activity")
+        session.start(mode: .pomodoro, minutes: 25, now: 0)
+        suite.expect(NotchTimerSupport.showsActivity(session, in: defaults), "a running countdown shows by default")
+        defaults.set(true, forKey: DefaultsKey.notchHideTimerCountdown)
+        suite.expect(!NotchTimerSupport.showsActivity(session, in: defaults)
+               && NotchTimerSupport.isEnabled(in: defaults),
+               "hiding the countdown leaves the timer enabled for session controls and completion")
+        let visible = NotchSupport.compactActivities(
+            timer: NotchTimerSupport.showsActivity(session, in: defaults),
+            downloads: false, agents: false, calendar: false, music: true)
+        var selection = NotchActivitySelection()
+        selection.select(.timer, available: [.timer, .music])
+        suite.expect(visible == [.music] && selection.current(available: visible) == .music,
+               "hiding a selected Pomodoro countdown lets music take the closed island")
+        suite.expect(NotchNotificationSupport.isEnabled(in: defaults),
+               "hiding the timer leaves notifications enabled")
+        session.pause(at: 60)
+        suite.expect(!NotchTimerSupport.showsActivity(session, in: defaults), "a paused countdown stays hidden")
+        session.resume(at: 60)
+        suite.expect(session.isRunning && session.finishIfDue(at: 25 * 60) && session.canStartNext,
+               "a hidden Pomodoro still completes and offers its next phase")
+        suite.expect(NotchSupport.compactActivities(
+            timer: NotchTimerSupport.showsActivity(session, in: defaults),
+            downloads: false, agents: false, calendar: false, music: true) == [.timer, .music],
+               "a finished timer shows in the closed island while its countdown is hidden")
+        session.startNext(at: 25 * 60)
+        suite.expect(!NotchTimerSupport.showsActivity(session, in: defaults), "the next phase counts down hidden again")
+        defaults.set(false, forKey: DefaultsKey.notchHideTimerCountdown)
+        suite.expect(NotchTimerSupport.showsActivity(session, in: defaults),
+               "showing the countdown again restores the existing session's activity")
         let preferenceKeys = [DefaultsKey.notchTimerEnabled, DefaultsKey.notchCameraEnabled, DefaultsKey.notchAccessoriesEnabled]
+        for key in preferenceKeys { defaults.set(false, forKey: key) }
+        suite.expect(!NotchTimerSupport.isEnabled(in: defaults) && !NotchCameraSupport.isEnabled(in: defaults)
+               && !NotchAccessorySupport.isEnabled(in: defaults), "timer, camera and accessory activity can be turned off")
         for key in preferenceKeys { defaults.set(true, forKey: key) }
         suite.expect(NotchTimerSupport.isEnabled(in: defaults) && NotchCameraSupport.isEnabled(in: defaults)
-               && NotchAccessorySupport.isEnabled(in: defaults), "each explicit opt-in enables its activity")
+               && NotchAccessorySupport.isEnabled(in: defaults), "turning them back on restores their activity")
         suite.expect(NotchCameraSupport.canPresent(expanded: true, selected: .camera, appPanel: false,
             captureControls: false, in: defaults), "the mirror can start only on its selected, expanded surface")
         suite.expect(!NotchCameraSupport.canPresent(expanded: false, selected: .camera, appPanel: false,

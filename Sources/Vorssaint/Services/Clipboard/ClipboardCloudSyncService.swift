@@ -153,7 +153,7 @@ actor ClipboardCloudSyncActor {
         guard (try? ensureLoaded()) != nil else { return state.pending.count }
         let seq = state.nextSequence
         state.nextSequence += 1
-        state.pending.removeAll { $0.kind == .upsert && $0.item?.id == record.id }
+        // Peers pull every sequence in order. Coalescing here would leave a permanent gap.
         state.pending.append(Event(sequence: seq,
                                    deviceID: state.deviceID,
                                    kind: .upsert,
@@ -238,9 +238,9 @@ actor ClipboardCloudSyncActor {
             var uploadedCount = 0
             var uploadedBytes = 0
             var highestUploadedSeq = state.publishedSequence
-            var remaining: [Event] = []
+            let batch = state.pending.prefix(CloudBatchBudget.maxUploadEvents)
 
-            for (idx, event) in state.pending.enumerated() {
+            for event in batch {
                 let clear = try encoder.encode(event)
                 let sealed = try YTCE2Cryptography.seal(clear, passphrase: creds.syncPassphrase)
                 if CloudBatchBudget.fitsInBatch(currentCount: uploadedCount,
@@ -254,7 +254,7 @@ actor ClipboardCloudSyncActor {
                     uploadedBytes += sealed.count
                     highestUploadedSeq = max(highestUploadedSeq, event.sequence)
                 } else {
-                    remaining.append(contentsOf: state.pending[idx...])
+                    if uploadedCount == 0 { throw CocoaError(.fileReadTooLarge) }
                     break
                 }
             }
@@ -270,7 +270,7 @@ actor ClipboardCloudSyncActor {
                                    contentType: "application/json",
                                    creds: creds)
                 state.publishedSequence = highestUploadedSeq
-                state.pending = remaining
+                CloudSyncProgress.acknowledge(&state.pending, through: highestUploadedSeq, by: \.sequence)
                 _ = stateStore.save(state)
             }
 
@@ -281,7 +281,9 @@ actor ClipboardCloudSyncActor {
                 var pulledBytes = 0
                 var incoming: [Event] = []
 
+                var stagedCursors = state.cursors
                 for href in headHrefs {
+                    guard pulledCount < CloudBatchBudget.maxPullEvents else { break }
                     guard let fileName = href.split(separator: "/").last.map(String.init),
                           fileName.hasSuffix(".json") else { continue }
                     let peerHex = String(fileName.dropLast(5)).lowercased()
@@ -291,7 +293,9 @@ actor ClipboardCloudSyncActor {
                                                        maxBytes: CloudBatchBudget.maxHeadBytes,
                                                        creds: creds)
                     let peerHead = try decoder.decode(Head.self, from: headBytes)
-                    let cursor = state.cursors[peerHex] ?? 0
+                    guard peerHead.version == 2, compactUUID(peerHead.deviceID) == peerHex,
+                          peerHead.lastSequence < Int64.max else { throw CocoaError(.fileReadCorruptFile) }
+                    let cursor = stagedCursors[peerHex] ?? 0
                     guard peerHead.lastSequence > cursor else { continue }
 
                     var seq = cursor + 1
@@ -313,14 +317,18 @@ actor ClipboardCloudSyncActor {
                         incoming.append(event)
                         pulledCount += 1
                         pulledBytes += encrypted.count
-                        state.cursors[peerHex] = seq
+                        guard event.deviceID == peerHead.deviceID else { throw CocoaError(.fileReadCorruptFile) }
+                        try CloudSyncProgress.stage(event.sequence, from: peerHex, in: &stagedCursors)
                         seq += 1
                     }
                 }
 
                 if !incoming.isEmpty {
-                    state.inbox = incoming
-                    _ = stateStore.save(state)
+                    var next = state
+                    next.inbox = incoming
+                    next.cursors = stagedCursors
+                    guard stateStore.save(next) else { throw CocoaError(.fileWriteUnknown) }
+                    state = next
                 }
             }
 
@@ -431,6 +439,7 @@ final class ClipboardCloudSyncCoordinator: ObservableObject {
     private let actor = ClipboardCloudSyncActor()
     private var pollTimer: Timer?
     private var isApplyingRemote = false
+    private var followUpPull: Bool?
 
     private init() {
         Task { await refreshVaultMetadata() }
@@ -502,7 +511,10 @@ final class ClipboardCloudSyncCoordinator: ObservableObject {
     }
 
     private func performSync(pullRemote: Bool) async {
-        guard !isSyncing else { return }
+        if isSyncing {
+            followUpPull = pullRemote || followUpPull == true
+            return
+        }
         isSyncing = true
         statusMessage = "Syncing…"
         let folder = remoteFolder
@@ -510,7 +522,7 @@ final class ClipboardCloudSyncCoordinator: ObservableObject {
         pendingUploads = outcome.pendingUploads
         deviceShortID = outcome.deviceIDShort
 
-        if outcome.success, !outcome.pulledEvents.isEmpty {
+        if isSyncEnabled, folder == remoteFolder, outcome.success, !outcome.pulledEvents.isEmpty {
             isApplyingRemote = true
             ClipboardHistoryService.shared.applyCloudEvents(outcome.pulledEvents)
             isApplyingRemote = false
@@ -518,6 +530,10 @@ final class ClipboardCloudSyncCoordinator: ObservableObject {
         }
         statusMessage = outcome.message
         isSyncing = false
+        if let pull = followUpPull {
+            followUpPull = nil
+            if isSyncEnabled { await performSync(pullRemote: pull) }
+        }
     }
 
     static func makeRecord(from entry: ClipboardHistoryEntry) -> ClipboardCloudSyncActor.Record? {
@@ -550,7 +566,7 @@ final class ClipboardCloudSyncCoordinator: ObservableObject {
         case .image:
             guard let name = entry.imageFile,
                   let png = ClipboardImageStore.imageData(named: name),
-                  png.count <= CloudBatchBudget.maxSingleEventBytes else { return nil }
+                  png.count <= (CloudBatchBudget.maxSingleEventBytes - 4096) / 4 * 3 else { return nil }
             return ClipboardCloudSyncActor.Record(
                 id: entry.id,
                 kind: 2,

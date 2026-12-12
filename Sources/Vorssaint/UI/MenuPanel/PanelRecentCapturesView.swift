@@ -20,6 +20,7 @@ struct PanelRecentCapturesView: View {
 struct RecentCapturesView: View {
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var history = RecentCaptureService.shared
+    @Environment(\.notchPresentation) private var inNotch
     @State private var confirmingClear = false
 
     var onClose: (() -> Void)?
@@ -31,8 +32,10 @@ struct RecentCapturesView: View {
         FeatureStrings.recentCaptures(l10n.language)
     }
 
-    private var visibleEntries: [RecentCaptureEntry] {
-        history.entries.filter { entry in
+    private var visibleEntries: [RecentCaptureEntry] { Self.visible(history.entries) }
+
+    static func visible(_ entries: [RecentCaptureEntry]) -> [RecentCaptureEntry] {
+        entries.filter { entry in
             entry.kind == .screenshot
                 ? AppFeature.screenshot.isAvailable
                 : AppFeature.screenRecorder.isAvailable
@@ -61,7 +64,7 @@ struct RecentCapturesView: View {
                 .font(.system(size: 12, weight: .semibold))
             Spacer()
             Button {
-                confirmingClear = true
+                if inNotch { Self.confirmClearAboveIsland() } else { confirmingClear = true }
             } label: {
                 Image(systemName: "trash")
                     .font(.system(size: 11, weight: .semibold))
@@ -82,6 +85,17 @@ struct RecentCapturesView: View {
                 .help(l10n.s.uninstallerCancel)
                 .accessibilityLabel(l10n.s.uninstallerCancel)
             }
+        }
+    }
+
+    /// The dialog would hang from the island as a sheet; there it asks on its own.
+    static func confirmClearAboveIsland() {
+        DispatchQueue.main.async {
+            let l10n = L10n.shared
+            let text = FeatureStrings.recentCaptures(l10n.language)
+            guard NSAlert.confirmAboveIsland(text.clear, message: "", action: text.clear, destructive: true,
+                                             cancel: l10n.s.uninstallerCancel) else { return }
+            RecentCaptureService.shared.clear()
         }
     }
 
@@ -167,7 +181,7 @@ struct RecentCapturesView: View {
                     .scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             } else {
-                Image(systemName: entry.kind == .screenshot ? "photo" : "film")
+                Image(systemName: entry.kind == .screenshot ? "photo" : (entry.audioOnly == true ? "waveform" : "film"))
                     .font(.system(size: 20, weight: .medium))
                     .foregroundStyle(.tertiary)
             }

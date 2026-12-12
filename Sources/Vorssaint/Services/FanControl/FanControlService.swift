@@ -3,6 +3,7 @@
 
 import AppKit
 import Foundation
+import os
 import ServiceManagement
 
 final class FanControlService: ObservableObject {
@@ -19,27 +20,58 @@ final class FanControlService: ObservableObject {
     @Published private(set) var snapshot: FanControlSnapshot = .empty
     @Published private(set) var error: FanControlErrorCode?
     @Published private(set) var isWorking = false
-    @Published private(set) var isCurveArmed = false
+    @Published private(set) var interruption: FanControlInterruption? = {
+        if let dismissed = UserDefaults.standard.string(forKey: DefaultsKey.fanControlDismissedStop) {
+            return .dismissed(FanControlStopReason(rawValue: dismissed))
+        }
+        return UserDefaults.standard.string(forKey: DefaultsKey.fanControlInterruptedStop)
+            .flatMap(FanControlInterruption.init(storedStop:))
+    }()
 
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "vorssaint",
+                                    category: "FanControl")
     private let probeQueue = DispatchQueue(label: "com.vorssaint.fan-control.probe",
                                            qos: .utility)
+    private var probePending = false
     private var probeHardware: FanControlHardware?
     private var connection: NSXPCConnection?
-    private var timer: Timer?
-    private var panelIsVisible = false
-    private var isSleeping = false
-    private var helperUnreachable = false
-    private var requestInFlight = false
-    private var requestGeneration = 0
-    private var registrationAttemptedVersion: String?
-    private var observingWorkspace = false
-    private var probeInFlight = false
+    @Published private(set) var isCurveArmed = false
+    private var curveChange: DispatchWorkItem?
     private var takeoverConfirmations = 0
     private var takeoverRetryNotBefore: TimeInterval = 0
     private var handbackCooldownNotBefore: TimeInterval = 0
-    private var curveReapplyWorkItem: DispatchWorkItem?
-    private var curveReapplyPending = false
-    private static let curveReapplyDelay: TimeInterval = 0.4
+
+    private var timer: Timer?
+    private var panelIsVisible = false
+    private var requestInFlight: FanControlRequest?
+    private var requestGeneration = 0
+    private var tickCount = 0
+    private var registrationAttemptedVersion: String?
+    private var observingWorkspace = false
+    private var resumeAttempt: DispatchWorkItem?
+    private var resumeFailures = 0
+    // Only an accepted Apply on this connection establishes ownership.
+    private var supportsOwnedRestore: Bool?
+    private var activeConfiguration: FanControlConfiguration?
+    private var workspaceIsSleeping = false
+    private var hadActiveControl: Bool {
+        supportsOwnedRestore != nil
+    }
+    private var recoveryPollInterval = 2
+    private var checkingUnregister = false
+
+    // Kept until the next accepted Apply. An empty reason means the client
+    // could not identify why its own control ended.
+    private var interruptedStop: String? {
+        UserDefaults.standard.string(forKey: DefaultsKey.fanControlInterruptedStop)
+    }
+
+    // Reconstruct the pending handoff once at launch. A later manual Apply
+    // sets the normal recovery marker for its own, separate request.
+    @Published private(set) var awaitingSystemControl: Bool = {
+        UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded)
+            && UserDefaults.standard.string(forKey: DefaultsKey.fanControlInterruptedStop) != nil
+    }()
 
     private static var appService: SMAppService {
         SMAppService.daemon(plistName: FanControlIdentifiers.plistName)
@@ -52,7 +84,6 @@ final class FanControlService: ObservableObject {
     }
 
     private init() {
-        isCurveArmed = UserDefaults.standard.bool(forKey: DefaultsKey.fanControlCurveArmed)
         refreshAccessState()
     }
 
@@ -63,35 +94,55 @@ final class FanControlService: ObservableObject {
     }
 
     static func recoverIfNeeded() {
-        guard UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) else { return }
-        shared.restoreAutomatic()
+        if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlUnregisterPending) {
+            if !AppFeature.fanControl.isAvailable {
+                shared.checkingUnregister = true
+                if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded), shared.interruptedStop == nil {
+                    shared.observeFailedHandoff(nil)
+                }
+                shared.startTimerIfNeeded()
+                shared.restoreThenUnregister()
+                return
+            }
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlUnregisterPending)
+        }
+        if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) {
+            // A previous process cannot own this connection. Observe its helper's recovery.
+            if shared.awaitingSystemControl { shared.startTimerIfNeeded() }
+            else { shared.observeFailedHandoff(nil) }
+        } else if let configuration = resumableConfiguration {
+            _ = shared.beginResume(configuration)
+        } else if let stored = UserDefaults.standard.string(forKey: DefaultsKey.fanControlResumeConfiguration),
+                  !stored.isEmpty, FanControlConfiguration.decodeResume(stored) == nil {
+            // Older builds saved an active curve before receiving a release acknowledgement.
+            shared.recordInterruption(nil)
+        }
     }
 
     func syncWithPreferences() {
-        isCurveArmed = UserDefaults.standard.bool(forKey: DefaultsKey.fanControlCurveArmed)
-        if AppFeature.fanControl.isAvailable {
-            if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) {
-                restoreAutomatic()
-            } else if isCurveArmed {
-                refreshLocalProbe()
-                startTimerIfNeeded()
-            } else {
-                stopIdleWorkIfPossible()
+        syncSensorCurve()
+        let available = AppFeature.fanControl.isAvailable
+        if available, UserDefaults.standard.bool(forKey: DefaultsKey.fanControlUnregisterPending) {
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlUnregisterPending)
+            if checkingUnregister {
+                cancelUnregisterCheck()
+                return
             }
-        } else {
-            setCurveArmed(false)
-            restoreThenUnregister()
         }
+        if awaitingSystemControl || checkingUnregister { startTimerIfNeeded(); return }
+        // The Hub also syncs features that stayed installed in a preset.
+        guard !available else { return }
+        // A sleep release may still be waiting for its reply.
+        activeConfiguration = nil
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlResumeConfiguration)
+        cancelResumeRetry()
+        restoreThenUnregister()
     }
 
     func panelDidAppear() {
         panelIsVisible = true
         startObservingSystemState()
-        if snapshot.isCooling {
-            heartbeat()
-        } else {
-            refreshLocalProbe()
-        }
+        refresh()
         startTimerIfNeeded()
     }
 
@@ -101,10 +152,10 @@ final class FanControlService: ObservableObject {
     }
 
     func refresh() {
+        guard !checkingUnregister, requestInFlight != .replaceRegistration else { return }
         refreshAccessState()
-        if accessState == .enabled, !helperUnreachable {
-            guard !replaceRegistrationIfNeeded() else { return }
-            requestStatus()
+        if accessState == .enabled {
+            requestStatus(checkRegistration: true)
         } else {
             refreshLocalProbe()
         }
@@ -116,7 +167,6 @@ final class FanControlService: ObservableObject {
         case .requiresApproval:
             SMAppService.openSystemSettingsLoginItems()
         case .enabled:
-            helperUnreachable = false
             requestStatus()
         case .unavailable:
             error = .helperUnavailable
@@ -147,36 +197,20 @@ final class FanControlService: ObservableObject {
     }
 
     func applyConfiguration(_ configuration: FanControlConfiguration) {
-        applyConfiguration(configuration, userInitiated: true)
+        guard !isWorking, !awaitingSystemControl else { return }
+        if prepareSensorCurve(configuration) { return }
+        // The user's own choice replaces any resume still waiting to retry.
+        cancelResumeRetry(keepingInterruption: interruptedStop != nil)
+        applyConfiguration(configuration, resuming: false)
     }
 
-    func applyStoredCurve(userInitiated: Bool) {
-        guard userInitiated || (!isSleeping && !helperUnreachable && !isWorking && !requestInFlight) else { return }
-        let defaults = UserDefaults.standard
-        let sensor = FanControlTemperatureSource(
-            rawValue: defaults.string(forKey: DefaultsKey.fanControlSensor) ?? "")
-            ?? FanControlPolicy.defaultSensor
-        applyConfiguration(
-            .curve(sensor: sensor,
-                   threshold: FanControlPolicy.clampedThreshold(
-                    defaults.object(forKey: DefaultsKey.fanControlThreshold) as? Int
-                        ?? FanControlPolicy.defaultThreshold),
-                   accelerationFactor: FanControlPolicy.clampAccelerationFactor(
-                    defaults.object(forKey: DefaultsKey.fanControlAcceleration) as? Double
-                        ?? FanControlPolicy.defaultAccelerationFactor)),
-            userInitiated: userInitiated
-        )
-    }
-
-    func applyConfiguration(_ configuration: FanControlConfiguration, userInitiated: Bool) {
-        guard userInitiated || (!isWorking && !requestInFlight) else { return }
+    private func applyConfiguration(_ configuration: FanControlConfiguration, resuming: Bool) {
         guard FanControlPolicy.validConfiguration(configuration) else {
             error = .controlFailed
             return
         }
         if configuration.mode == .system {
-            setCurveArmed(false)
-            restoreAutomatic()
+            returnToSystem()
             return
         }
         guard accessState == .enabled else { authorize(); return }
@@ -185,167 +219,232 @@ final class FanControlService: ObservableObject {
             return
         }
         error = nil
-        if userInitiated {
-            takeoverRetryNotBefore = 0
-            handbackCooldownNotBefore = 0
-        }
         let retrySnapshot = snapshot
-        let armCurve = configuration.mode == .curve
         startObservingSystemState()
-        let generation = beginRequest()
+        let generation = beginRequest(.apply)
         UserDefaults.standard.set(true, forKey: DefaultsKey.fanControlRecoveryNeeded)
-        if userInitiated { isWorking = true }
-        send(replyTimeout: Self.controlReplyTimeout) { proxy, reply in
+        if !resuming {
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlResumeConfiguration)
+        }
+        isWorking = true
+        send(replyTimeout: 40, { proxy, reply in
             proxy.applyConfiguration(encodedConfiguration, withReply: reply)
-        } completion: { response in
-            guard self.finishRequest(generation) else { return }
-            if userInitiated { self.isWorking = false }
+        }) { response in
+            guard self.finishRequest(generation, response: response) else { return }
+            self.isWorking = false
             guard let response else {
-                self.markHelperUnreachable(.helperUnavailable)
+                // The helper may already have applied the setting. Its watchdog
+                // owns recovery, including when a different client connects.
+                self.observeFailedHandoff(nil)
                 return
             }
-            self.helperUnreachable = false
+            if response.error == .controlFailed, !response.snapshot.isCooling,
+               self.hadActiveControl || response.localStopReason != nil || (resuming && response.retryableApply != true) {
+                // An automatic retry requires evidence from this Apply, including
+                // when an older helper cannot say whether it rolled the write back.
+                self.observeFailedHandoff(response.localStopReason, applyFailed: response.localStopReason == nil)
+            }
             self.apply(response)
-            if response.succeeded {
-                self.setCurveArmed(armCurve)
-                if response.snapshot.isCooling {
-                    self.startTimerIfNeeded()
+            if response.succeeded, response.snapshot.isCooling {
+                self.supportsOwnedRestore = response.supportsOwnedRestore == true
+                self.activeConfiguration = configuration
+                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlResumeConfiguration)
+                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlInterruptedStop)
+                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlDismissedStop)
+                self.resumeFailures = 0
+                self.interruption = nil
+                if resuming, self.supportsOwnedRestore != true {
+                    self.disconnectForRecovery()
                 } else {
-                    UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
-                    if armCurve {
-                        self.startTimerIfNeeded()
-                    } else {
-                        self.restoreAutomatic(supersedingCurrentRequest: false,
-                                              preserving: response.error,
-                                              retrySnapshot: retrySnapshot)
-                    }
+                    self.startTimerIfNeeded()
                 }
+            } else if response.error == .alreadyControlled {
+                self.observeFailedHandoff(nil)
             } else {
-                // An automatic takeover the helper refused (another fan tool,
-                // unreadable sensor) must not be retried every poll.
-                if !userInitiated {
-                    self.takeoverRetryNotBefore = ProcessInfo.processInfo.systemUptime
-                        + FanControlPolicy.takeoverRetryBackoff
-                }
                 self.restoreAutomatic(supersedingCurrentRequest: false,
-                                      preserving: response.error ?? .controlFailed,
-                                      retrySnapshot: retrySnapshot)
-                if self.snapshot.fans.isEmpty { self.refreshLocalProbe() }
+                                      preserving: response,
+                                      retrySnapshot: retrySnapshot, resuming: resuming)
             }
         }
     }
 
-    func restoreAutomatic() {
-        cancelCurveReapply()
-        setCurveArmed(false)
-        restoreAutomatic(supersedingCurrentRequest: false)
-    }
-
-    /// Curve settings edited while a curve is armed or running. Rapid slider
-    /// changes collapse into one request, and a change made while another
-    /// request is in flight is sent once it finishes, so the helper always
-    /// ends up on the latest stored values instead of the first one dragged.
-    func scheduleCurveReapply() {
-        curveReapplyWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.curveReapplyWorkItem = nil
-            self.curveReapplyPending = true
-            self.performCurveReapply()
+    func forgetResume() {
+        activeConfiguration = nil
+        if let reason = snapshot.stopReason {
+            dismissStop(reason)
+        } else if case .stopped(let reason) = interruption {
+            dismissStop(reason)
+        } else if interruption == .applyFailed {
+            dismissStop(nil)
         }
-        curveReapplyWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.curveReapplyDelay, execute: item)
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlResumeConfiguration)
+        cancelResumeRetry()
     }
 
-    private func cancelCurveReapply() {
-        curveReapplyWorkItem?.cancel()
-        curveReapplyWorkItem = nil
-        curveReapplyPending = false
+    private func dismissStop(_ reason: FanControlStopReason?) {
+        interruption = .dismissed(reason)
+        UserDefaults.standard.set(reason?.rawValue ?? "", forKey: DefaultsKey.fanControlDismissedStop)
     }
 
-    private func performCurveReapply() {
-        guard curveReapplyPending else { return }
-        let curveActive = isCurveArmed
-            || (snapshot.isCooling && snapshot.configuration?.mode == .curve)
-        guard curveActive else {
-            curveReapplyPending = false
-            return
-        }
-        // Retried from finishRequest once the current request settles.
-        guard !isWorking, !requestInFlight else { return }
-        curveReapplyPending = false
-        takeoverConfirmations = 0
-        applyStoredCurve(userInitiated: false)
-    }
-
-    private func setCurveArmed(_ armed: Bool) {
-        isCurveArmed = armed
-        if armed {
-            UserDefaults.standard.set(true, forKey: DefaultsKey.fanControlCurveArmed)
-        } else {
-            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlCurveArmed)
-        }
+    func returnToSystem() {
+        armSensorCurve(false)
+        forgetResume()
+        restoreAutomatic(supersedingCurrentRequest: false, explicit: true)
     }
 
     private func restoreAutomatic(supersedingCurrentRequest: Bool,
-                                  preserving failure: FanControlErrorCode? = nil,
-                                  retrySnapshot: FanControlSnapshot? = nil) {
-        guard supersedingCurrentRequest || !isWorking else { return }
+                                  explicit: Bool = false, resumeAfterRelease: Bool = false,
+                                  preserving refusal: FanControlResponse? = nil,
+                                  retrySnapshot: FanControlSnapshot? = nil,
+                                  resuming: Bool = false) {
+        if awaitingSystemControl { startTimerIfNeeded(); return }
+        guard requestInFlight != .restore, supersedingCurrentRequest || !isWorking else { return }
+        if requestInFlight == .apply || (!explicit && hadActiveControl && supportsOwnedRestore != true) {
+            disconnectForRecovery()
+            return
+        }
         refreshAccessState()
-        guard accessState == .enabled else { return }
-        let generation = beginRequest()
+        guard accessState == .enabled else {
+            if hadActiveControl { disconnectForRecovery() }
+            return
+        }
+        let owned = !explicit && supportsOwnedRestore == true && connection != nil
+        let generation = beginRequest(.restore)
         isWorking = true
         startTimerIfNeeded()
-        send(replyTimeout: Self.controlReplyTimeout) { proxy, reply in
-            proxy.restoreAutomatic(withReply: reply)
+        send { proxy, reply in
+            if explicit { proxy.restoreAutomatic(withReply: reply) }
+            else if owned { proxy.restoreOwnedControl(withReply: reply) }
+            else { proxy.status(withReply: reply) }
         } completion: { response in
-            guard self.finishRequest(generation) else { return }
+            guard self.finishRequest(generation, response: response) else { return }
             self.isWorking = false
-            guard let response else {
-                self.markHelperUnreachable(.helperUnavailable)
-                if let retrySnapshot, self.snapshot.fans.isEmpty {
-                    self.snapshot = retrySnapshot
+            let configuration = self.activeConfiguration
+            let failure = refusal.map { $0.error ?? .controlFailed }
+            guard let response, response.succeeded, !response.snapshot.isCooling else {
+                if let response { self.apply(response) }
+                if !self.awaitingSystemControl {
+                    let applyFailed = refusal != nil && (refusal?.retryableApply == true || self.interruptedStop == nil)
+                    self.observeFailedHandoff(nil, applyFailed: applyFailed)
                 }
                 return
             }
             self.apply(response)
-            if response.succeeded, !response.snapshot.isCooling {
-                if self.snapshot.fans.isEmpty, let retrySnapshot {
-                    self.snapshot = retrySnapshot
-                }
-                if let failure { self.error = failure }
-                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
-                if !AppFeature.fanControl.isAvailable {
-                    do {
-                        try Self.appService.unregister()
-                        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlHelperVersion)
-                        self.refreshAccessState()
-                    } catch {
-                        self.error = .helperUnavailable
-                    }
-                }
-                self.stopIdleWorkIfPossible()
+            if owned, resumeAfterRelease, let configuration {
+                self.rememberForResume(configuration)
+            }
+            if self.snapshot.fans.isEmpty, let retrySnapshot {
+                self.snapshot.fans = retrySnapshot.fans
+            }
+            if failure == .controlFailed, !resuming {
+                self.interruption = .applyFailed
+            } else if let failure {
+                self.error = failure
+            }
+            self.finishSystemHandoff()
+            guard !self.workspaceIsSleeping else { return }
+            if resuming, let refusal {
+                self.resumeDidFail(refusal)
+            } else if resumeAfterRelease, let configuration = Self.resumableConfiguration {
+                _ = self.beginResume(configuration)
             }
         }
     }
 
+    private func disconnectForRecovery() {
+        requestGeneration += 1
+        requestInFlight = nil
+        observeFailedHandoff(nil)
+        connection?.invalidate()
+        connection = nil
+    }
+
+    private func finishSystemHandoff() {
+        awaitingSystemControl = false
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
+        if !AppFeature.fanControl.isAvailable {
+            // Releasing our session does not reserve the idle daemon for removal.
+            restoreThenUnregister()
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlUnregisterPending)
+        stopIdleWorkIfPossible()
+    }
+
     static func restoreBeforeTerminationIfNeeded() {
+        if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlUnregisterPending) {
+            shared.releaseUnregisterConnection()
+            shared.timer?.invalidate()
+            shared.timer = nil
+            return
+        }
         guard UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) else { return }
         shared.restoreBeforeTermination()
     }
 
     private func restoreBeforeTermination() {
-        send(replyTimeout: Self.controlReplyTimeout) { proxy, reply in
-            proxy.restoreAutomatic(withReply: reply)
-        } completion: { response in
-            if let response, response.succeeded, !response.snapshot.isCooling {
-                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
-            }
+        let canRelease = supportsOwnedRestore == true && !awaitingSystemControl
+            && requestInFlight != .apply && requestInFlight != .restore
+        let configuration = activeConfiguration
+        timer?.invalidate()
+        timer = nil
+        requestGeneration += 1
+        requestInFlight = nil
+        // Persist uncertainty before sending. A later process can observe system
+        // control, but only this process may consume this connection's release ACK.
+        if !awaitingSystemControl { recordInterruption(nil) }
+        if canRelease, let response = restoreOwnedBeforeExit(), response.succeeded, !response.snapshot.isCooling {
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlInterruptedStop)
+            if let configuration { rememberForResume(configuration) }
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
         }
-        // Losing the authenticated client connection is itself a restore
-        // trigger in the helper, including if the reply cannot beat app exit.
         connection?.invalidate()
         connection = nil
+    }
+
+    private func restoreOwnedBeforeExit() -> FanControlResponse? {
+        guard let connection else { return nil }
+        let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var reply: FanControlResponse?
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in semaphore.signal() })
+            as? FanControlXPCProtocol else { return nil }
+        proxy.restoreOwnedControl { data in
+            lock.withLock { reply = FanControlIPC.decode(data) }
+            semaphore.signal()
+        }
+        // XPC delivers this reply off the main queue. Never hold up quit for
+        // an unavailable helper or let a late callback change preferences.
+        guard semaphore.wait(timeout: .now() + 1) == .success else { return nil }
+        return lock.withLock { reply }
+    }
+
+    /// Remember whether the attempted uninstall is removing a registration
+    /// that must be restored if the app remains installed.
+    static var hasRegisteredHelperForRemoval: Bool {
+        switch appService.status {
+        case .notRegistered, .notFound: return false
+        case .enabled, .requiresApproval: return true
+        @unknown default: return true
+        }
+    }
+
+    /// A failed permission reset leaves the app installed after the helper was
+    /// removed. Try to restore its registration and report whether it can run;
+    /// macOS may require approval again even when registration succeeds.
+    static func restoreRegistrationAfterFailedRemoval() -> Bool {
+        let service = appService
+        if service.status == .notRegistered || service.status == .notFound {
+            try? service.register()
+        }
+        let status = service.status
+        if status == .enabled || status == .requiresApproval {
+            UserDefaults.standard.set(helperVersion, forKey: DefaultsKey.fanControlHelperVersion)
+        } else {
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlHelperVersion)
+        }
+        DispatchQueue.main.async { shared.refresh() }
+        return status == .enabled
     }
 
     /// Used by the complete-uninstall path from its background queue. The
@@ -358,12 +457,16 @@ final class FanControlService: ObservableObject {
     @discardableResult
     static func restoreAndUnregisterForRemoval() -> Bool {
         let service = appService
-        guard service.status == .enabled else {
-            guard service.status != .notRegistered else { return true }
+        let status = service.status
+        guard status == .enabled else {
+            guard status != .notRegistered else { return true }
             // A pending recovery keeps the daemon deliberately: it is the only
             // thing that can put the fans back. Still not a clean detach.
             guard !UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded)
             else { return false }
+            // A fresh install can report notFound before its first registration.
+            // Only skip unregistering once pending recovery has been ruled out.
+            if status == .notFound { return true }
             return unregisterForRemoval(service)
         }
         let connection = NSXPCConnection(machServiceName: FanControlIdentifiers.helperID,
@@ -403,39 +506,176 @@ final class FanControlService: ObservableObject {
         }
     }
 
+    // MARK: - Resume
+
+    func resumePreferenceDidChange() {
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlResumeConfiguration)
+        cancelResumeRetry(keepingInterruption: interruptedStop != nil)
+    }
+
+    /// The manual speed or curve to bring back when the app opens or the Mac
+    /// wakes, while resume is on and the user has not returned to System.
+    private static var resumableConfiguration: FanControlConfiguration? {
+        // Picking System in the card is a return to System too, even when a
+        // safety stop had already handed the fans back and left no button.
+        guard !UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded),
+              UserDefaults.standard.string(forKey: DefaultsKey.fanControlInterruptedStop) == nil,
+              AppFeature.fanControl.isAvailable,
+              UserDefaults.standard.bool(forKey: DefaultsKey.fanControlResume),
+              UserDefaults.standard.string(forKey: DefaultsKey.fanControlMode)
+                != FanControlMode.system.rawValue else { return nil }
+        return FanControlConfiguration.decodeResume(
+            UserDefaults.standard.string(forKey: DefaultsKey.fanControlResumeConfiguration) ?? "")
+    }
+
+    /// A resume never asks for approval or opens System Settings: without an
+    /// enabled helper the fans stay with the system until the user acts.
+    private func resume(_ configuration: FanControlConfiguration) -> Bool {
+        refreshAccessState()
+        guard accessState == .enabled, !Self.helperAwaitsRegistration else { return false }
+        applyConfiguration(configuration, resuming: true)
+        return true
+    }
+
+    /// A launch or wake starts over with the full retry budget.
+    private func beginResume(_ configuration: FanControlConfiguration) -> Bool {
+        cancelResumeRetry()
+        guard !isWorking, !FanControlResumePolicy.defersResume(thermalState: ProcessInfo.processInfo.thermalState) else {
+            startObservingSystemState()
+            scheduleResumeAttempt(after: FanControlResumePolicy.retryDelays[0])
+            return true
+        }
+        return resume(configuration)
+    }
+
+    private func cancelResumeRetry(keepingInterruption: Bool = false) {
+        cancelResumeAttempt()
+        resumeFailures = 0
+        if case .dismissed = interruption { return }
+        if !keepingInterruption { interruption = nil }
+    }
+
+    /// One refused resume used to leave the fans on System for good while the
+    /// card still showed the curve, so a hot Mac kept its fans at idle speed.
+    private func resumeDidFail(_ refusal: FanControlResponse) {
+        guard Self.resumableConfiguration != nil else { return }
+        guard refusal.retryableApply == true, refusal.error == .controlFailed, refusal.localStopReason == nil else {
+            interruption = .resumeFailed
+            return
+        }
+        Self.log.error("Fan control resume attempt \(self.resumeFailures + 1) failed after a retryable refusal")
+        scheduleResumeRetry()
+    }
+
+    private func scheduleResumeRetry() {
+        guard let delay = FanControlResumePolicy.retryDelay(afterFailures: resumeFailures) else {
+            interruption = .resumeFailed
+            Self.log.error("Fan control resume gave up; the fans stay with the system")
+            return
+        }
+        resumeFailures += 1
+        scheduleResumeAttempt(after: delay)
+    }
+
+    private func retryResume() {
+        guard !workspaceIsSleeping, let configuration = Self.resumableConfiguration else { return }
+        guard !isWorking,
+              !FanControlResumePolicy.defersResume(thermalState: ProcessInfo.processInfo.thermalState) else {
+            scheduleResumeAttempt(after: FanControlResumePolicy.retryDelays[0])
+            return
+        }
+        guard !snapshot.isCooling else { return }
+        if !resume(configuration) { interruption = .resumeFailed }
+    }
+
+    /// Both panel refreshes and heartbeats can be the first to see a stopped session.
+    private func applyStatus(_ response: FanControlResponse) {
+        if isCurveArmed, hadActiveControl, response.succeeded, !response.snapshot.isCooling,
+           response.snapshot.stopReason == nil, !awaitingSystemControl {
+            // A healthy curve voluntarily released control after cooling down.
+            apply(response)
+            handbackCooldownNotBefore = Foundation.ProcessInfo.processInfo.systemUptime + FanControlPolicy.handbackCooldown
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
+            return
+        }
+        if hadActiveControl, !response.snapshot.isCooling || response.error == .alreadyControlled {
+            // Even on the same connection, an idle heartbeat returns global
+            // status. Another client may have started and stopped between reads.
+            if response.succeeded {
+                recordInterruption(nil)
+            } else {
+                observeFailedHandoff(nil)
+            }
+        }
+        apply(response)
+        guard response.succeeded, !response.snapshot.isCooling else { return }
+        if awaitingSystemControl {
+            // Status confirms automatic control. Its last stop is global to all clients.
+            isWorking = false
+            finishSystemHandoff()
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
+        stopIdleWorkIfPossible()
+    }
+
+    private func scheduleResumeAttempt(after delay: TimeInterval) {
+        resumeAttempt?.cancel()
+        let attempt = DispatchWorkItem { [weak self] in
+            self?.resumeAttempt = nil
+            self?.retryResume()
+        }
+        resumeAttempt = attempt
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: attempt)
+    }
+
+    private func cancelResumeAttempt() {
+        resumeAttempt?.cancel()
+        resumeAttempt = nil
+    }
+
+    /// An update brought a helper other than the registered one. Kept control
+    /// would hold the recovery flag that blocks its registration swap, so a
+    /// resume waits for Fan Control to open and register it first.
+    private static var helperAwaitsRegistration: Bool {
+        let installed = UserDefaults.standard.string(forKey: DefaultsKey.fanControlHelperVersion) ?? ""
+        return !installed.isEmpty && installed != helperVersion
+    }
+
+    private func rememberForResume(_ configuration: FanControlConfiguration) {
+        guard AppFeature.fanControl.isAvailable,
+              UserDefaults.standard.bool(forKey: DefaultsKey.fanControlResume),
+              UserDefaults.standard.string(forKey: DefaultsKey.fanControlMode) != FanControlMode.system.rawValue,
+              let stored = FanControlConfiguration.encodeResume(configuration) else { return }
+        UserDefaults.standard.set(stored, forKey: DefaultsKey.fanControlResumeConfiguration)
+    }
+
     // MARK: - Requests
 
-    /// Status and heartbeat replies only read SMC state; anything slower means
-    /// the helper is wedged. Control requests can legitimately take longer:
-    /// the stopped-fan force-start path sleeps and retries for tens of seconds.
-    private static let statusReplyTimeout: TimeInterval = 8
-    private static let controlReplyTimeout: TimeInterval = 40
-
-    private func requestStatus() {
-        guard !requestInFlight else { return }
+    private func requestStatus(checkRegistration: Bool = false) {
+        guard accessState == .enabled, requestInFlight == nil else { return }
         let generation = beginRequest()
         send { proxy, reply in proxy.status(withReply: reply) } completion: { response in
-            guard self.finishRequest(generation) else { return }
-            guard let response else {
-                self.markHelperUnreachable(.helperUnavailable)
+            guard self.finishRequest(generation, response: response) else { return }
+            if !AppFeature.fanControl.isAvailable || self.checkingUnregister {
+                if self.hadActiveControl { self.restoreThenUnregister() }
+                else { self.checkUnregisterStatus(response) }
                 return
             }
-            self.helperUnreachable = false
-            self.apply(response)
-            // Any decoded reply proves that the installed helper speaks this
-            // protocol, even when the hardware itself is unsupported.
-            UserDefaults.standard.set(Self.helperVersion,
-                                      forKey: DefaultsKey.fanControlHelperVersion)
-            if response.succeeded, !response.snapshot.isCooling {
-                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
-            }
-            if self.snapshot.fans.isEmpty, response.error != .noFans {
-                self.refreshLocalProbe()
+            guard let response else { return }
+            self.applyStatus(response)
+            // Bootstrap unversioned registrations. A compatible reply can also
+            // come from an older daemon awaiting replacement after recovery.
+            let registered = UserDefaults.standard.string(forKey: DefaultsKey.fanControlHelperVersion) ?? ""
+            if registered.isEmpty, AppFeature.fanControl.isAvailable {
+                UserDefaults.standard.set(Self.helperVersion, forKey: DefaultsKey.fanControlHelperVersion)
+            } else if checkRegistration {
+                self.replaceRegistrationIfNeeded(after: response)
             }
         }
     }
 
-    private func send(replyTimeout: TimeInterval = FanControlService.statusReplyTimeout,
+    private func send(replyTimeout: TimeInterval = 8,
                       _ operation: @escaping (FanControlXPCProtocol, @escaping (Data) -> Void) -> Void,
                       completion: @escaping (FanControlResponse?) -> Void) {
         var finished = false
@@ -450,7 +690,7 @@ final class FanControlService: ObservableObject {
                 // new request, which must get a fresh usable connection.
                 if let failedConnection, self?.connection === failedConnection {
                     failedConnection.invalidate()
-                    self?.connection = nil
+                    self?.connectionLost(failedConnection)
                 }
                 completion(response)
             }
@@ -465,18 +705,16 @@ final class FanControlService: ObservableObject {
         // finished flag first wins; the losers must do nothing at all, so a
         // late timeout can never tear down a connection a newer request,
         // sharing the same connection, still has in flight.
-        let sentConnection = remote.connection
+        let sentConnection = connection
         let timeout = DispatchWorkItem { finish(nil, sentConnection) }
         timeoutWorkItem = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + replyTimeout, execute: timeout)
-        operation(remote.proxy) { data in
+        operation(remote) { data in
             finish(FanControlIPC.decode(data), nil)
         }
     }
 
-    private func proxy(errorHandler: @escaping (NSXPCConnection) -> Void)
-        -> (proxy: FanControlXPCProtocol, connection: NSXPCConnection)? {
-        guard FanControlIdentifiers.hasTrustedSignature else { return nil }
+    private func proxy(errorHandler: @escaping (NSXPCConnection) -> Void) -> FanControlXPCProtocol? {
         if connection == nil {
             let connection = NSXPCConnection(machServiceName: FanControlIdentifiers.helperID,
                                              options: .privileged)
@@ -486,96 +724,108 @@ final class FanControlService: ObservableObject {
                 DispatchQueue.main.async {
                     guard let connection, self?.connection === connection else { return }
                     connection.invalidate()
-                    self?.connection = nil
+                    self?.connectionLost(connection)
                 }
             }
             connection.invalidationHandler = { [weak self, weak connection] in
                 DispatchQueue.main.async {
                     guard let connection else { return }
-                    if self?.connection === connection { self?.connection = nil }
+                    self?.connectionLost(connection)
                 }
             }
             connection.activate()
             self.connection = connection
         }
         guard let connection else { return nil }
-        guard let remoteObject = connection.remoteObjectProxyWithErrorHandler(
-                { _ in errorHandler(connection) }) as? FanControlXPCProtocol else { return nil }
-        return (remoteObject, connection)
+        return connection.remoteObjectProxyWithErrorHandler { _ in errorHandler(connection) }
+            as? FanControlXPCProtocol
+    }
+
+    private func connectionLost(_ lost: NSXPCConnection) {
+        guard connection === lost else { return }
+        connection = nil
+        let request = requestInFlight
+        guard hadActiveControl || request != nil else { return }
+        // The helper ties ownership to the connection, even between requests.
+        // A replacement can confirm automatic control but cannot identify our stop.
+        _ = finishRequest(requestGeneration, response: nil)
+        requestGeneration += 1
+        if checkingUnregister { startTimerIfNeeded(); return }
+        if request == .prepareUnregister { isWorking = false; return }
+        if hadActiveControl || request == .apply || request == .restore {
+            observeFailedHandoff(nil)
+        }
     }
 
     private func heartbeat() {
-        guard snapshot.isCooling, !requestInFlight, !isWorking else { return }
+        guard snapshot.isCooling, requestInFlight == nil, !isWorking else { return }
         let generation = beginRequest()
         send { proxy, reply in proxy.heartbeat(withReply: reply) } completion: { response in
-            guard self.finishRequest(generation) else { return }
-            guard let response else {
-                self.markHelperUnreachable(.helperUnavailable)
-                return
-            }
-            self.apply(response)
-            if response.succeeded, !response.snapshot.isCooling {
-                self.takeoverConfirmations = 0
-                let now = ProcessInfo.processInfo.systemUptime
-                if response.snapshot.stopReason != nil {
-                    self.takeoverRetryNotBefore = max(
-                        self.takeoverRetryNotBefore,
-                        now + FanControlPolicy.takeoverRetryBackoff
-                    )
-                } else {
-                    self.handbackCooldownNotBefore = max(
-                        self.handbackCooldownNotBefore,
-                        now + FanControlPolicy.handbackCooldown
-                    )
-                }
-                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
-                self.stopIdleWorkIfPossible()
-            }
+            guard self.finishRequest(generation, response: response), let response else { return }
+            self.applyStatus(response)
         }
     }
 
     private func apply(_ response: FanControlResponse) {
-        if !response.snapshot.fans.isEmpty
-            || response.error == .noFans
-            || response.error == .unsupportedHardware
-            || snapshot.fans.isEmpty {
-            snapshot = response.snapshot
-        } else {
-            var merged = snapshot
-            merged.isCooling = response.snapshot.isCooling
-            merged.endsAt = response.snapshot.endsAt
-            merged.stopReason = response.snapshot.stopReason
-            merged.coolingLevel = response.snapshot.coolingLevel
-            merged.configuration = response.snapshot.configuration
-            if let temperatures = response.snapshot.temperatures {
-                merged.temperatures = temperatures
+        // An idle helper may have lost its history. Rearm the notice only
+        // when a new session or a different reported stop is observed.
+        let reason = response.snapshot.stopReason
+        if !awaitingSystemControl, response.succeeded, case .dismissed(let dismissed) = interruption {
+            if response.snapshot.isCooling || (dismissed != nil && reason != nil && reason != dismissed) {
+                if interruptedStop != nil {
+                    UserDefaults.standard.set(FanControlInterruption.acknowledgedStop,
+                                              forKey: DefaultsKey.fanControlInterruptedStop)
+                }
+                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlDismissedStop)
+                interruption = nil
+            } else if dismissed == nil, let reason {
+                dismissStop(reason)
             }
-            snapshot = merged
         }
+        if !response.snapshot.isCooling || response.error == .alreadyControlled {
+            supportsOwnedRestore = nil
+            activeConfiguration = nil
+        }
+        snapshot = response.snapshot
         error = response.error
     }
 
-    private func markHelperUnreachable(_ failure: FanControlErrorCode) {
-        helperUnreachable = true
-        error = failure
-        connection?.invalidate()
-        connection = nil
-        refreshLocalProbe()
+    private func recordInterruption(_ reason: FanControlStopReason?, applyFailed: Bool = false) {
+        if isCurveArmed { armSensorCurve(false) }
+        interruption = applyFailed ? .applyFailed : .stopped(reason)
+        supportsOwnedRestore = nil
+        activeConfiguration = nil
+        let stored = applyFailed ? FanControlInterruption.refusedApply : reason.map { "local." + $0.rawValue } ?? ""
+        UserDefaults.standard.set(stored, forKey: DefaultsKey.fanControlInterruptedStop)
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlDismissedStop)
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlResumeConfiguration)
+        cancelResumeAttempt()
     }
 
-    private func beginRequest() -> Int {
+    private func observeFailedHandoff(_ reason: FanControlStopReason?, applyFailed: Bool = false) {
+        recordInterruption(reason, applyFailed: applyFailed)
+        awaitingSystemControl = true
+        UserDefaults.standard.set(true, forKey: DefaultsKey.fanControlRecoveryNeeded)
+        tickCount = 0
+        recoveryPollInterval = 2
+        startTimerIfNeeded()
+    }
+
+    private func beginRequest(_ request: FanControlRequest = .read) -> Int {
         requestGeneration += 1
-        requestInFlight = true
+        requestInFlight = request
         return requestGeneration
     }
 
-    private func finishRequest(_ generation: Int) -> Bool {
+    private func finishRequest(_ generation: Int, response: FanControlResponse?) -> Bool {
         guard generation == requestGeneration else { return false }
-        requestInFlight = false
-        if curveReapplyPending {
-            // Deferred so it runs after the caller's completion has settled
-            // isWorking and the armed state.
-            DispatchQueue.main.async { [weak self] in self?.performCurveReapply() }
+        requestInFlight = nil
+        if response == nil {
+            var last = snapshot
+            last.temperatures = nil
+            last.gpuPoweredDown = nil
+            snapshot = last
+            error = .helperUnavailable
         }
         return true
     }
@@ -583,10 +833,7 @@ final class FanControlService: ObservableObject {
     // MARK: - Registration and local reads
 
     private func refreshAccessState() {
-        guard FanControlIdentifiers.hasTrustedSignature else {
-            accessState = .unavailable
-            return
-        }
+        guard FanControlIdentifiers.hasTrustedSignature else { accessState = .unavailable; return }
         switch Self.appService.status {
         case .notRegistered: accessState = .notRegistered
         case .enabled: accessState = .enabled
@@ -598,53 +845,70 @@ final class FanControlService: ObservableObject {
         }
     }
 
-    /// Apple requires a changed embedded daemon to be unregistered before it
-    /// is registered again. This runs once per app build and only when the user
-    /// opens an already-authorized Fan Control surface.
-    private func replaceRegistrationIfNeeded() -> Bool {
-        let installed = UserDefaults.standard.string(forKey: DefaultsKey.fanControlHelperVersion) ?? ""
+    /// A compatible older daemon can still serve the panel. Replace it only
+    /// when the running daemon can reserve itself against another client's Apply.
+    private func replaceRegistrationIfNeeded(after response: FanControlResponse) {
         let current = Self.helperVersion
-        guard !installed.isEmpty, installed != current,
-              registrationAttemptedVersion != current,
-              !UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) else { return false }
-        registrationAttemptedVersion = current
-        isWorking = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
-            guard let self, self.isWorking,
-                  self.registrationAttemptedVersion == current else { return }
-            self.isWorking = false
-            self.markHelperUnreachable(.helperUnavailable)
+        guard panelIsVisible, Self.helperAwaitsRegistration, registrationAttemptedVersion != current,
+              response.supportsUnregisterPreparation == true, !response.snapshot.isCooling,
+              !UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) else { return }
+        prepareForUnregister { reserved in
+            if self.checkingUnregister {
+                if reserved { self.finishUnregisterCheck(reserved: true) }
+                else { self.startTimerIfNeeded() }
+                return
+            }
+            guard reserved else { return }
+            guard self.panelIsVisible, AppFeature.fanControl.isAvailable,
+                  let reservation = self.connection else {
+                self.releaseUnregisterConnection()
+                return
+            }
+            self.replaceReservedRegistration(using: reservation)
         }
+    }
+
+    private func replaceReservedRegistration(using reservation: NSXPCConnection) {
+        let current = Self.helperVersion
+        registrationAttemptedVersion = current
+        // The reservation must outlive the panel and all its requests until
+        // Service Management finishes terminating the old daemon.
+        connection = nil
+        let generation = beginRequest(.replaceRegistration)
+        isWorking = true
         Self.appService.unregister { error in
             DispatchQueue.main.async {
-                guard error == nil else {
-                    self.isWorking = false
-                    self.markHelperUnreachable(.helperUnavailable)
+                reservation.invalidate()
+                guard generation == self.requestGeneration else { return }
+                self.requestInFlight = nil
+                self.isWorking = false
+                if error == nil {
+                    UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlHelperVersion)
+                }
+                self.refreshAccessState()
+                guard AppFeature.fanControl.isAvailable else {
+                    self.restoreThenUnregister()
                     return
                 }
+                guard error == nil else { self.error = .helperUnavailable; return }
                 do {
                     try Self.appService.register()
                     UserDefaults.standard.set(current, forKey: DefaultsKey.fanControlHelperVersion)
-                    self.isWorking = false
                     self.refreshAccessState()
-                    if self.accessState == .enabled { self.requestStatus() }
+                    if self.panelIsVisible, self.accessState == .enabled { self.requestStatus() }
                 } catch {
-                    self.isWorking = false
                     self.refreshAccessState()
-                    self.markHelperUnreachable(.helperUnavailable)
+                    self.error = .helperUnavailable
                 }
             }
         }
-        return true
     }
 
     private func refreshLocalProbe() {
-        guard !probeInFlight else { return }
-        probeInFlight = true
+        guard !probePending else { return }
+        probePending = true
         probeQueue.async {
-            defer {
-                DispatchQueue.main.async { self.probeInFlight = false }
-            }
+            defer { DispatchQueue.main.async { self.probePending = false } }
             if self.probeHardware == nil { self.probeHardware = FanControlHardware() }
             let result: Result<FanControlSnapshot, FanControlErrorCode>
             guard let probe = self.probeHardware else {
@@ -678,146 +942,230 @@ final class FanControlService: ObservableObject {
     }
 
     private func applyProbe(_ result: Result<FanControlSnapshot, FanControlErrorCode>) {
+        guard accessState != .enabled || (isCurveArmed && !self.snapshot.isCooling && !workspaceIsSleeping && requestInFlight == nil) else { return }
         switch result {
         case .success(let snapshot):
             applyProbeSnapshot(snapshot,
                                error: snapshot.fans.contains(where: \.isManuallyControlled)
                                    ? .alreadyControlled : nil)
         case .failure(let error):
-            if self.snapshot.fans.isEmpty {
-                self.snapshot = .empty
-            }
-            if self.error == nil { self.error = error }
+            snapshot = .empty
+            self.error = error
         }
     }
 
     private func applyProbeSnapshot(_ snapshot: FanControlSnapshot,
                                     error: FanControlErrorCode?) {
-        if !snapshot.fans.isEmpty {
-            var next = snapshot
-            if self.snapshot.isCooling {
-                next.isCooling = true
-                next.coolingLevel = self.snapshot.coolingLevel
-                next.configuration = self.snapshot.configuration
-                next.endsAt = self.snapshot.endsAt
-                next.stopReason = self.snapshot.stopReason
-            }
-            if !Self.displayEquivalent(next, self.snapshot) {
-                self.snapshot = next
-            }
-        }
-        if error == .alreadyControlled {
-            if !self.snapshot.isCooling {
-                self.error = error
-            }
-        } else if self.error == .noFans || self.error == .unsupportedHardware {
-            self.error = error
-        }
-    }
-
-    private static func displayEquivalent(_ lhs: FanControlSnapshot, _ rhs: FanControlSnapshot) -> Bool {
-        guard lhs.fans.count == rhs.fans.count,
-              lhs.isCooling == rhs.isCooling else { return false }
-        let fansMatch = zip(lhs.fans, rhs.fans).allSatisfy { left, right in
-            left.index == right.index
-                && left.isManuallyControlled == right.isManuallyControlled
-                && abs(left.actualRPM - right.actualRPM) < 40
-                && abs(left.targetRPM - right.targetRPM) < 40
-        }
-        guard fansMatch else { return false }
-        let leftTemps = lhs.temperatures ?? []
-        let rightTemps = rhs.temperatures ?? []
-        guard leftTemps.count == rightTemps.count else { return false }
-        return zip(leftTemps, rightTemps).allSatisfy { left, right in
-            left.source == right.source && abs(left.celsius - right.celsius) < 0.5
-        }
+        guard accessState != .enabled || (isCurveArmed && !self.snapshot.isCooling && !workspaceIsSleeping && requestInFlight == nil) else { return }
+        self.snapshot = snapshot
+        self.error = error
+        if error == nil { tryTakeOverIfNeeded() } else { takeoverConfirmations = 0 }
     }
 
     private func restoreThenUnregister() {
+        UserDefaults.standard.set(true, forKey: DefaultsKey.fanControlUnregisterPending)
+        guard requestInFlight != .replaceRegistration else { return }
         refreshAccessState()
-        guard accessState != .notRegistered else { return }
+        guard accessState != .notRegistered else {
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlHelperVersion)
+            finishUnregisterCheck(reserved: false, controlConfirmed: false)
+            return
+        }
         if accessState != .enabled {
-            guard !UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) else {
-                error = .authorizationRequired
+            if hadActiveControl || requestInFlight == .apply { disconnectForRecovery() }
+            error = accessState == .requiresApproval ? .authorizationRequired : .helperUnavailable
+            if checkingUnregister || UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) {
+                checkingUnregister = true
+                startTimerIfNeeded()
+            } else {
+                finishUnregisterCheck(reserved: false, controlConfirmed: false)
+            }
+            return
+        }
+        if hadActiveControl || requestInFlight == .apply {
+            restoreAutomatic(supersedingCurrentRequest: true)
+        } else {
+            // Keep this wait across a lost first status reply or process exit.
+            checkingUnregister = true
+            startTimerIfNeeded()
+            requestStatus()
+        }
+    }
+
+    private func checkUnregisterStatus(_ response: FanControlResponse?) {
+        checkingUnregister = true
+        UserDefaults.standard.set(true, forKey: DefaultsKey.fanControlUnregisterPending)
+        guard let response else {
+            startTimerIfNeeded()
+            return
+        }
+        apply(response)
+        guard response.supportsUnregisterPreparation == true else {
+            // Legacy helpers have no atomic way to deny a new Apply before
+            // removal. Only an outstanding control recovery still needs observation.
+            let idle = !response.snapshot.isCooling && (response.succeeded || response.error == .noFans
+                                                        || response.error == .unsupportedHardware)
+            if idle || !UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) {
+                finishUnregisterCheck(reserved: false, controlConfirmed: idle)
+            } else {
+                startTimerIfNeeded()
+            }
+            return
+        }
+        guard !response.snapshot.isCooling else { startTimerIfNeeded(); return }
+        prepareForUnregister { reserved in
+            if reserved { self.finishUnregisterCheck(reserved: true) }
+            else { self.startTimerIfNeeded() }
+        }
+    }
+
+    private func prepareForUnregister(_ completion: @escaping (Bool) -> Void) {
+        let generation = beginRequest(.prepareUnregister)
+        isWorking = true
+        send { proxy, reply in proxy.prepareForUnregister(withReply: reply) } completion: { response in
+            guard self.finishRequest(generation, response: response) else { return }
+            self.isWorking = false
+            let reserved = response?.succeeded == true && response?.snapshot.isCooling == false
+            if reserved { self.refreshAccessState() }
+            // Approval can change while the ACK is in flight. A lost ACK may
+            // also leave a reservation behind.
+            if response == nil || (reserved && self.accessState != .enabled) {
+                self.connection?.invalidate()
+                self.connection = nil
+                completion(false)
                 return
             }
+            completion(reserved)
+        }
+    }
+
+    private func releaseUnregisterConnection() {
+        requestGeneration += 1
+        requestInFlight = nil
+        checkingUnregister = false
+        let releasedConnection = connection
+        connection = nil
+        releasedConnection?.invalidate()
+    }
+
+    private func cancelUnregisterCheck() {
+        releaseUnregisterConnection()
+        isWorking = awaitingSystemControl
+        if awaitingSystemControl { startTimerIfNeeded() }
+        else if !panelIsVisible {
+            timer?.invalidate()
+            timer = nil
+            stopObservingSystemState()
+        }
+    }
+
+    private func finishUnregisterCheck(reserved: Bool, controlConfirmed: Bool = true) {
+        let disabled = !AppFeature.fanControl.isAvailable
+        if controlConfirmed {
+            awaitingSystemControl = false
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
+        } else if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) {
+            if interruptedStop == nil { recordInterruption(nil) }
+            awaitingSystemControl = true
+        }
+        if disabled, reserved {
             do {
                 try Self.appService.unregister()
                 UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlHelperVersion)
                 refreshAccessState()
             } catch {
                 self.error = .helperUnavailable
-            }
-            return
-        }
-        let generation = beginRequest()
-        isWorking = true
-        send(replyTimeout: Self.controlReplyTimeout) { proxy, reply in
-            proxy.restoreAutomatic(withReply: reply)
-        } completion: { response in
-            guard self.finishRequest(generation) else { return }
-            self.isWorking = false
-            guard let response, response.succeeded, !response.snapshot.isCooling else { return }
-            UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlRecoveryNeeded)
-            guard !AppFeature.fanControl.isAvailable else {
-                self.stopIdleWorkIfPossible()
+                // Release the reservation during backoff. Each retry must
+                // establish that the daemon is still idle on a new connection.
+                releaseUnregisterConnection()
+                checkingUnregister = true
+                startTimerIfNeeded()
                 return
             }
-            do {
-                try Self.appService.unregister()
-                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlHelperVersion)
-                self.refreshAccessState()
-            } catch {
-                self.error = .helperUnavailable
-            }
-            self.stopIdleWorkIfPossible()
+        }
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlUnregisterPending)
+        releaseUnregisterConnection()
+        isWorking = false
+        if disabled {
+            timer?.invalidate()
+            timer = nil
+            stopObservingSystemState()
+        } else {
+            stopIdleWorkIfPossible()
         }
     }
 
     // MARK: - Timers and system state
 
-    private func startTimerIfNeeded() {
-        guard panelIsVisible || snapshot.isCooling || isCurveArmed
-                || UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) else { return }
-        startObservingSystemState()
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            if self.snapshot.isCooling {
-                self.heartbeat()
-                return
-            }
-            // An armed curve keeps watching temperatures while the panel is
-            // closed; without fresh local reads it would act on stale data.
-            if self.panelIsVisible || self.isCurveArmed {
-                self.refreshLocalProbe()
-            }
-            self.tryTakeOverIfNeeded()
+    private func syncSensorCurve() {
+        let enabled = AppFeature.fanControl.isAvailable && !awaitingSystemControl
+            && UserDefaults.standard.bool(forKey: DefaultsKey.fanControlCurveArmed)
+        armSensorCurve(enabled)
+        if enabled {
+            refreshAccessState()
+            startTimerIfNeeded()
+            pollSensorCurve()
         }
-        timer.tolerance = 0.1
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+    }
+
+    private func armSensorCurve(_ armed: Bool) {
+        curveChange?.cancel()
+        curveChange = nil
+        takeoverConfirmations = 0
+        if isCurveArmed != armed { isCurveArmed = armed }
+        UserDefaults.standard.set(armed, forKey: DefaultsKey.fanControlCurveArmed)
+    }
+
+    private func prepareSensorCurve(_ configuration: FanControlConfiguration) -> Bool {
+        let custom = configuration.mode == .curve && configuration.curves.isEmpty
+        armSensorCurve(custom)
+        guard custom else { return false }
+        takeoverRetryNotBefore = 0
+        cancelResumeRetry()
+        forgetResume()
+        startTimerIfNeeded()
+        return !snapshot.isCooling
+    }
+
+    func scheduleCurveReapply() {
+        guard isCurveArmed else { return }
+        curveChange?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isCurveArmed, self.snapshot.isCooling else { return }
+            if self.isWorking || self.requestInFlight != nil { self.scheduleCurveReapply(); return }
+            self.applyConfiguration(self.sensorConfiguration, resuming: false)
+        }
+        curveChange = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    private var sensorConfiguration: FanControlConfiguration {
+        let d = UserDefaults.standard
+        return .curve(sensor: FanControlTemperatureSource(rawValue: d.string(forKey: DefaultsKey.fanControlSensor) ?? "") ?? FanControlPolicy.defaultSensor,
+                      threshold: FanControlPolicy.clampedThreshold(d.integer(forKey: DefaultsKey.fanControlThreshold)),
+                      accelerationFactor: FanControlPolicy.clampAccelerationFactor(d.double(forKey: DefaultsKey.fanControlAcceleration)))
+    }
+
+    private func pollSensorCurve() {
+        guard !workspaceIsSleeping, !isWorking, requestInFlight == nil, !awaitingSystemControl, !checkingUnregister,
+              AppFeature.fanControl.isAvailable else { return }
+        if accessState != .enabled { refreshAccessState() }
+        guard accessState == .enabled else { return }
+        refreshLocalProbe()
     }
 
     private func tryTakeOverIfNeeded() {
-        guard isCurveArmed, !snapshot.isCooling, !helperUnreachable, !isSleeping,
-              !isWorking, !requestInFlight else { return }
+        guard isCurveArmed, !snapshot.isCooling, !workspaceIsSleeping, AppFeature.fanControl.isAvailable,
+              accessState == .enabled, !awaitingSystemControl, !checkingUnregister,
+              !isWorking, requestInFlight == nil else { return }
         guard !FanControlPolicy.thermalStateBlocksTakeover(ProcessInfo.processInfo.thermalState) else {
             takeoverConfirmations = 0
             return
         }
-        let defaults = UserDefaults.standard
-        let sensor = FanControlTemperatureSource(
-            rawValue: defaults.string(forKey: DefaultsKey.fanControlSensor) ?? "")
-            ?? FanControlPolicy.defaultSensor
+        let configuration = sensorConfiguration
         switch FanControlPolicy.curveDemand(
-            sensor: sensor,
-            threshold: FanControlPolicy.clampedThreshold(
-                defaults.object(forKey: DefaultsKey.fanControlThreshold) as? Int
-                    ?? FanControlPolicy.defaultThreshold),
-            accelerationFactor: FanControlPolicy.clampAccelerationFactor(
-                defaults.object(forKey: DefaultsKey.fanControlAcceleration) as? Double
-                    ?? FanControlPolicy.defaultAccelerationFactor),
+            sensor: configuration.sensor, threshold: configuration.threshold,
+            accelerationFactor: configuration.accelerationFactor,
             temperatures: snapshot.temperatures ?? []
         ) {
         // Above the threshold is not enough: taking over switches the system's
@@ -833,19 +1181,66 @@ final class FanControlService: ObservableObject {
                   now >= takeoverRetryNotBefore,
                   cooledDown else { return }
             takeoverConfirmations = 0
-            applyStoredCurve(userInitiated: false)
+            takeoverRetryNotBefore = now + FanControlPolicy.takeoverRetryBackoff
+            applyConfiguration(configuration, resuming: false)
         case .cooling, .belowThreshold, .unavailable:
             takeoverConfirmations = 0
         }
     }
 
+    private func startTimerIfNeeded() {
+        guard isCurveArmed || panelIsVisible || snapshot.isCooling || checkingUnregister
+                || UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) else { return }
+        startObservingSystemState()
+        if awaitingSystemControl || checkingUnregister { isWorking = true }
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.poll()
+        }
+        // The helper drops cooling once a heartbeat is `heartbeatLimit` seconds
+        // old, so a second's cadence has six to spare; matching the leeway the
+        // helper's own watchdog already takes lets these wakes coalesce with
+        // everything else on the run loop instead of standing alone.
+        timer?.tolerance = 0.1
+        if let timer { RunLoop.main.add(timer, forMode: .common) }
+    }
+
+    private func poll() {
+        tickCount += 1
+        if awaitingSystemControl || checkingUnregister {
+            guard requestInFlight == nil, tickCount.isMultiple(of: recoveryPollInterval) else { return }
+            refreshAccessState()
+            if accessState == .enabled { requestStatus() }
+            else if accessState == .notRegistered, !AppFeature.fanControl.isAvailable {
+                UserDefaults.standard.removeObject(forKey: DefaultsKey.fanControlHelperVersion)
+                finishUnregisterCheck(reserved: false, controlConfirmed: false)
+            } else if !checkingUnregister, !AppFeature.fanControl.isAvailable,
+                      !UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) {
+                finishUnregisterCheck(reserved: false, controlConfirmed: false)
+            }
+            recoveryPollInterval = min(recoveryPollInterval * 2, 60)
+        } else if snapshot.isCooling {
+            heartbeat()
+        } else if isCurveArmed {
+            pollSensorCurve()
+        } else if panelIsVisible, error != .controlFailed, tickCount.isMultiple(of: 2) {
+            refresh()
+        }
+    }
+
     private func stopIdleWorkIfPossible() {
-        guard !panelIsVisible, !snapshot.isCooling, !isCurveArmed,
+        guard !isCurveArmed, !checkingUnregister, !panelIsVisible, !snapshot.isCooling,
               !UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) else { return }
+        if requestInFlight == .prepareUnregister {
+            releaseUnregisterConnection()
+            isWorking = false
+        }
         timer?.invalidate()
         timer = nil
         connection?.invalidate()
         connection = nil
+        // A resume waits for the next wake, which only these observers see.
+        guard Self.resumableConfiguration == nil else { return }
         stopObservingSystemState()
     }
 
@@ -863,21 +1258,26 @@ final class FanControlService: ObservableObject {
         guard observingWorkspace else { return }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         observingWorkspace = false
+        workspaceIsSleeping = false
     }
 
     @objc private func workspaceWillSleep() {
-        isSleeping = true
-        if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) || isCurveArmed {
-            restoreAutomatic(supersedingCurrentRequest: true)
+        // A retry must not re-apply control on the way into sleep; the wake
+        // starts a fresh resume.
+        cancelResumeAttempt()
+        workspaceIsSleeping = true
+        if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) {
+            restoreAutomatic(supersedingCurrentRequest: true, resumeAfterRelease: true)
         }
     }
 
     @objc private func workspaceDidWake() {
-        isSleeping = false
+        guard workspaceIsSleeping else { return }
+        workspaceIsSleeping = false
+        guard !hadActiveControl, requestInFlight != .apply, requestInFlight != .restore else { return }
+        if let configuration = Self.resumableConfiguration, beginResume(configuration) { return }
         if UserDefaults.standard.bool(forKey: DefaultsKey.fanControlRecoveryNeeded) {
             restoreAutomatic(supersedingCurrentRequest: true)
-        } else if isCurveArmed {
-            applyStoredCurve(userInitiated: false)
         } else if panelIsVisible {
             refresh()
         }

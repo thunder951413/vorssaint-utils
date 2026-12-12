@@ -157,13 +157,8 @@ final class RecordingShareService: ObservableObject {
         }
     }
 
-    @discardableResult
-    func copy(_ url: URL) async -> Bool {
-        await withCheckedContinuation { continuation in
-            GeneralPasteboardAccess.shared.copyString(url.absoluteString) {
-                continuation.resume(returning: $0)
-            }
-        }
+    func copy(_ url: URL, completion: @escaping (Bool) -> Void = { _ in }) {
+        GeneralPasteboardAccess.shared.copyString(url.absoluteString, completion: completion)
     }
 
     private func deleteRemote(_ record: RecordingShareRecord) async throws {

@@ -9,6 +9,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import IOKit
 import VMStatisticsCompat
 
 enum PointerInputFeatureTests {
@@ -147,6 +148,20 @@ enum PointerInputFeatureTests {
         suite.expect(KeyboardDebounceConfig.decodeKeyWindows("37:100,bad,40:0,99:999")
                == [37: 100, 40: 0, 99: Defaults.defaultKeyboardDebounceWindowMs],
                "debounce key windows decode and sanitize stored values")
+        let preciseConfig = KeyboardDebounceConfig(enabled: true,
+                                                   globalWindowMs: 1,
+                                                   keyWindows: [:])
+        debounceState.reset()
+        suite.expect(!debounceDown(0, at: 90.0000, config: preciseConfig),
+               "a 1 ms keyboard window accepts the first press")
+        _ = debounceUp(0, at: 90.0005, config: preciseConfig)
+        suite.expect(debounceDown(0, at: 90.0010, config: preciseConfig),
+               "a 1 ms keyboard window still filters a same-key bounce")
+        suite.expect(!debounceDown(11, at: 90.0012, config: preciseConfig),
+               "different keys pressed within 5 ms are never filtered")
+        _ = debounceUp(11, at: 90.0014, config: preciseConfig)
+        suite.expect(!debounceDown(0, at: 90.0015, config: preciseConfig),
+               "the first key is accepted again after another key")
 
         // MARK: Mouse click debounce
 
@@ -209,11 +224,22 @@ enum PointerInputFeatureTests {
                 && !click(0, .up, at: 301, config: disabledClickConfig)
                 && !click(0, .down, at: 302, config: disabledClickConfig),
                "disabled click debounce is a complete pass-through")
+        let preciseClickConfig = MouseClickDebounceConfig(enabled: true, windowMilliseconds: 6)
+        clickState.reset()
+        suite.expect(!click(0, .down, at: 400, config: preciseClickConfig)
+                && !click(0, .up, at: 401, config: preciseClickConfig)
+                && !click(0, .down, at: 407, config: preciseClickConfig)
+                && !click(0, .up, at: 408, config: preciseClickConfig)
+                && click(0, .down, at: 413, config: preciseClickConfig),
+               "a 6 ms window keeps a click 6 ms after release and filters one 5 ms after")
         suite.expect(Defaults.sanitizedMouseClickDebounceWindow(5) == 5
+                && Defaults.sanitizedMouseClickDebounceWindow(6) == 6
                 && Defaults.sanitizedMouseClickDebounceWindow(100) == 100
+                && Defaults.sanitizedMouseClickDebounceWindow(4)
+                    == Defaults.defaultMouseClickDebounceWindowMs
                 && Defaults.sanitizedMouseClickDebounceWindow(0)
                     == Defaults.defaultMouseClickDebounceWindowMs,
-               "mouse click debounce keeps only its conservative settings range")
+               "mouse click debounce accepts any millisecond window from 5 to 100 ms")
         let clickDebounceServiceSource = (try? String(
             contentsOfFile: "Sources/Vorssaint/Services/MouseClickDebounce/MouseClickDebounceService.swift",
             encoding: .utf8)) ?? ""
@@ -243,6 +269,10 @@ enum PointerInputFeatureTests {
         suite.expect(clickDebounceRearm.contains("state.reset()")
                 && clickDebounceRearm.contains("SessionActivity.shared.isActive"),
                "click debounce resets before any safe tap re-arm")
+        // Its own stop switches the tap off, which the callback hears like a
+        // disable by the system; recovering from that undid suspend().
+        suite.expect(!clickDebounceRearm.contains("} else {"),
+               "click debounce leaves alone a tap its own stop switched off")
         suite.expect(clickDebounceServiceCode.contains(
             "recoveryGeneration == self.lifecycleGeneration"
         ), "click debounce drops disabled-tap recovery after a newer lifecycle change")
@@ -335,6 +365,23 @@ enum PointerInputFeatureTests {
                                                     accessibilityGranted: false,
                                                     sessionIsActive: true),
                "a modifying tap needs Accessibility even in the session on screen")
+
+        // Switching a tap off is reported to its callback like a disable by
+        // the system. Cleaning Mode suspends the middle click that way, and
+        // the notice used to sync it back from preferences under the hand
+        // wiping the trackpad.
+        suite.expect(SessionActivitySupport.disabledTapRecovery(tapHeld: false, tapShouldRun: true)
+                        == .leaveStopped,
+               "a tap suspended on purpose stays stopped although its feature is still wanted")
+        suite.expect(SessionActivitySupport.disabledTapRecovery(tapHeld: false, tapShouldRun: false)
+                        == .leaveStopped,
+               "a tap already given up has nothing left to tear down")
+        suite.expect(SessionActivitySupport.disabledTapRecovery(tapHeld: true, tapShouldRun: true)
+                        == .rearm,
+               "a tap the system disabled is switched back on while it should still run")
+        suite.expect(SessionActivitySupport.disabledTapRecovery(tapHeld: true, tapShouldRun: false)
+                        == .tearDown,
+               "a disabled tap that may no longer run is torn down instead of re-armed")
 
         // Launching into a session that is already switched away is announced
         // before the tap owners exist to hear it, so the state is read rather
@@ -463,6 +510,181 @@ enum PointerInputFeatureTests {
                "prefix matching stops at the org.mozilla. namespace boundary")
         suite.expect(!MouseNavigationSupport.shouldPassThrough(bundleIdentifier: nil),
                "an unknown frontmost app keeps the navigation behavior")
+        // Right after Forward, Finder and Safari still report Back as disabled
+        // for up to about a second; a quick change of direction must press it.
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: [nil, nil] as [String?],
+                                                        disabled: [["Back"], []], searchedInFull: true)?.item == "Back",
+               "a Back that still reads disabled is pressed, so a quick change of direction goes through")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: [nil] as [String?],
+                                                        disabled: [["Back"]],
+                                                        searchedInFull: true)?.readEnabled == false,
+               "a press on an item that read disabled is marked, so its refusal posts no shortcut")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: ["Back"], disabled: [["Indent"]],
+                                                        searchedInFull: true)?.item == "Back",
+               "an item that reads enabled wins over one that reads disabled")
+        // The Go menu can keep a key from another keyboard that carries
+        // another command in the app in front, which shows the declared one.
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: [nil, "Back"], disabled: [["Forward"], []],
+                                                        searchedInFull: true)
+                        .map { $0.item == "Back" && $0.shortcut == 1 } == true,
+               "an enabled item under the declared bracket wins over a disabled one under the Go menu's key")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: [nil, nil] as [String?],
+                                                        disabled: [["Forward"], ["Back"]], searchedInFull: true) == nil,
+               "items that read disabled under both shortcuts are left alone, since either may be really available")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: [nil, nil] as [String?],
+                                                        disabled: [["Indent", "Back"], []],
+                                                        searchedInFull: true) == nil,
+               "two items that read disabled under one shortcut are left alone, since an editing command can share it")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: [nil, nil] as [String?],
+                                                        disabled: [[], ["Back"]], searchedInFull: true)?.shortcut == 1,
+               "a Back that reads disabled under the declared bracket alone is pressed")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: [nil, nil] as [String?],
+                                                        disabled: [["Back"], []], searchedInFull: false) == nil,
+               "an item that reads disabled is left alone after a search cut short, which may have missed another")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: ["Back", nil], disabled: [[], []],
+                                                        searchedInFull: false)?.item == "Back",
+               "an item that reads enabled is pressed even when the search was cut short")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: ["Back", "Indent"], disabled: [[], []],
+                                                        searchedInFull: true)?.shortcut == 0,
+               "between enabled items the most likely shortcut wins")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: [nil, "Back"], disabled: [[], []],
+                                                        searchedInFull: true)?.readEnabled == true,
+               "an item that reads enabled keeps its shortcut fallback")
+        suite.expect(MouseNavigationSupport.itemToPress(enabled: [nil, nil] as [String?], disabled: [[], []],
+                                                        searchedInFull: true) == nil,
+               "with no item carrying a shortcut there is nothing to press")
+        suite.expect(MouseNavigationSupport.miss(sawDisabledItem: true, answeredInFull: true) == .disabled,
+               "items that read disabled keep the click even when none of them was pressed")
+        suite.expect(MouseNavigationSupport.miss(sawDisabledItem: false, answeredInFull: true) == .absent,
+               "menus read in full without any of the shortcuts count as having no command")
+        suite.expect(MouseNavigationSupport.miss(sawDisabledItem: false, answeredInFull: false) == .unanswered,
+               "menus not read in full may still hold a shortcut")
+        suite.expect(MouseNavigationSupport.returnsClick(miss: .absent, appStillInFront: true,
+                                                        pressedOverApp: true, pointerOverApp: true),
+               "an app with neither shortcut gets its side click back")
+        suite.expect(!MouseNavigationSupport.returnsClick(miss: .disabled, appStillInFront: true,
+                                                         pressedOverApp: true, pointerOverApp: true),
+               "a Back or Forward that refused its press keeps the click")
+        suite.expect(!MouseNavigationSupport.returnsClick(miss: .unanswered, appStillInFront: true,
+                                                         pressedOverApp: true, pointerOverApp: true),
+               "menus that did not answer in full keep the click")
+        suite.expect(!MouseNavigationSupport.returnsClick(miss: .absent, appStillInFront: false,
+                                                         pressedOverApp: true, pointerOverApp: true),
+               "a click is not handed back once another app came to the front during the search")
+        suite.expect(!MouseNavigationSupport.returnsClick(miss: .absent, appStillInFront: true,
+                                                         pressedOverApp: true, pointerOverApp: false),
+               "a click is not handed back once the pointer moved onto another app's window")
+        suite.expect(!MouseNavigationSupport.returnsClick(miss: .absent, appStillInFront: true,
+                                                         pressedOverApp: false, pointerOverApp: true),
+               "a click pressed over another app's window is not handed back after the pointer moved onto this one")
+
+        // MARK: Event timestamps at the HID tap (issue #1689)
+
+        // Apple Silicon ticks mach absolute time every 125/3 ns. At the HID
+        // stage hardware events carry those ticks, posted events nanoseconds.
+        let appleSilicon = EventTimestamp.Timebase(numer: 125, denom: 3)
+        let intel = EventTimestamp.Timebase(numer: 1, denom: 1)
+        func ticks(atMilliseconds milliseconds: UInt64) -> UInt64 {
+            milliseconds * 1_000_000 * 3 / 125
+        }
+        let nowTicks = ticks(atMilliseconds: 3_600_000)
+        suite.expect(EventTimestamp.nanoseconds(raw: ticks(atMilliseconds: 3_599_998),
+                                                nowTicks: nowTicks, timebase: appleSilicon)
+                == 3_599_998 * 1_000_000,
+               "a hardware event stamped in mach ticks reads as nanoseconds of uptime")
+        suite.expect(EventTimestamp.nanoseconds(raw: 3_599_999 * 1_000_000,
+                                                nowTicks: nowTicks, timebase: appleSilicon)
+                == 3_599_999 * 1_000_000,
+               "a posted event already stamped in nanoseconds keeps its value")
+        suite.expect(EventTimestamp.nanoseconds(raw: 3_599_999 * 1_000_000,
+                                                nowTicks: 3_600_000 * 1_000_000, timebase: intel)
+                == 3_599_999 * 1_000_000,
+               "a timebase of one nanosecond per tick passes timestamps through")
+        suite.expect(EventTimestamp.nanoseconds(ticks: 3_253_805_719_584, timebase: appleSilicon)
+                == 135_575_238_316_000
+                && EventTimestamp.nanoseconds(ticks: 3_251_232_217_924, timebase: appleSilicon)
+                == 135_468_009_080_166,
+               "tick conversion rounds down like the timestamps a session tap reports")
+        suite.expect(EventTimestamp.nanoseconds(ticks: .max, timebase: appleSilicon) == .max
+                && EventTimestamp.nanoseconds(raw: .max, nowTicks: nowTicks,
+                                              timebase: appleSilicon) == .max,
+               "a nonsense timestamp saturates instead of trapping inside an event tap")
+        let liveEvent = CGEvent(source: nil)
+        let liveTicks = mach_absolute_time()
+        liveEvent?.timestamp = liveTicks
+        let liveFromTicks = liveEvent.map(EventTimestamp.nanoseconds(of:))
+        let liveNanoseconds = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        liveEvent?.timestamp = liveNanoseconds
+        let liveFromNanoseconds = liveEvent.map(EventTimestamp.nanoseconds(of:))
+        suite.expect(liveFromTicks.map { $0 <= liveNanoseconds && liveNanoseconds - $0 < 1_000_000_000 }
+                == true
+                && liveFromNanoseconds == liveNanoseconds,
+               "events stamped with this Mac's mach clock or uptime nanoseconds share one clock")
+
+        // A 50 ms window measured in raw ticks would last about 2.1 s here.
+        let hidDebounceConfig = KeyboardDebounceConfig(enabled: true,
+                                                       globalWindowMs: 50,
+                                                       keyWindows: [:])
+        func hidKey(_ event: KeyboardDebounceState.EventKind, atMilliseconds milliseconds: UInt64) -> Bool {
+            debounceState.shouldSuppress(
+                keyCode: 0,
+                isAutoRepeat: false,
+                event: event,
+                timestampNanoseconds: EventTimestamp.nanoseconds(
+                    raw: ticks(atMilliseconds: milliseconds), nowTicks: nowTicks, timebase: appleSilicon),
+                config: hidDebounceConfig)
+        }
+        debounceState.reset()
+        suite.expect(!hidKey(.keyDown, atMilliseconds: 3_500_000)
+                && !hidKey(.keyUp, atMilliseconds: 3_500_060)
+                && hidKey(.keyDown, atMilliseconds: 3_500_080)
+                && !hidKey(.keyDown, atMilliseconds: 3_500_120)
+                && !hidKey(.keyUp, atMilliseconds: 3_500_180)
+                && !hidKey(.keyDown, atMilliseconds: 3_500_240),
+               "keyboard debounce on HID ticks drops a 20 ms bounce and accepts a press 60 ms after release")
+        clickState.reset()
+        func hidClick(_ event: MouseClickDebounceEvent, atMilliseconds milliseconds: UInt64) -> Bool {
+            clickState.shouldSuppress(
+                button: 0,
+                event: event,
+                timestampNanoseconds: EventTimestamp.nanoseconds(
+                    raw: ticks(atMilliseconds: milliseconds), nowTicks: nowTicks, timebase: appleSilicon),
+                config: clickConfig)
+        }
+        suite.expect(!hidClick(.down, atMilliseconds: 3_500_000)
+                && !hidClick(.up, atMilliseconds: 3_500_080)
+                && hidClick(.down, atMilliseconds: 3_500_090)
+                && hidClick(.up, atMilliseconds: 3_500_095)
+                && !hidClick(.down, atMilliseconds: 3_500_200)
+                && !hidClick(.up, atMilliseconds: 3_500_280),
+               "click debounce on HID ticks drops a 10 ms bounce and accepts a click 120 ms later")
+
+        // Keys this app posts are recognised on the event itself. Quit
+        // Protection confirms a press by posting a copy of the hardware key
+        // down, which keeps both the hardware timestamp and its source process
+        // id of 0. KeyboardDebounceTapTests feeds these through the tap handler.
+        let ownProcessID = Int64(getpid())
+        let hardwareKeyDown = CGEvent(keyboardEventSource: nil, virtualKey: 13, keyDown: true)
+        hardwareKeyDown?.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        hardwareKeyDown?.timestamp = ticks(atMilliseconds: 3_599_990)
+        let quitProtectionCopy = hardwareKeyDown?.copy()
+        quitProtectionCopy?.setIntegerValueField(.eventSourceUserData, value: OwnKeyEvent.quitProtectionMarker)
+        suite.expect(hardwareKeyDown.map(OwnKeyEvent.isPosted) == false,
+               "a hardware key press still goes through key debounce")
+        suite.expect(quitProtectionCopy?.getIntegerValueField(.eventSourceUnixProcessID) == 0
+                && quitProtectionCopy?.timestamp == hardwareKeyDown?.timestamp
+                && quitProtectionCopy.map(OwnKeyEvent.isPosted) == true,
+               "the Quit Protection copy of a held key is recognised although it keeps the hardware pid and time")
+        let snippetSource = CGEventSource(stateID: .hidSystemState)
+        snippetSource?.userData = OwnKeyEvent.textSnippetMarker
+        let snippetKey = CGEvent(keyboardEventSource: snippetSource, virtualKey: 49, keyDown: true)
+        snippetKey?.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        suite.expect(snippetKey.map(OwnKeyEvent.isPosted) == true,
+               "text a snippet retypes is recognised by its source marker alone")
+        suite.expect(OwnKeyEvent.isPosted(sourceProcessID: ownProcessID, userData: 0, ownProcessID: ownProcessID)
+                && !OwnKeyEvent.isPosted(sourceProcessID: 1, userData: 0, ownProcessID: ownProcessID)
+                && !OwnKeyEvent.isPosted(sourceProcessID: 0, userData: 0x564F, ownProcessID: ownProcessID),
+               "keys posted by this process skip debounce while other apps' posted keys do not")
 
         // MARK: Smooth scrolling
 
@@ -472,10 +694,120 @@ enum PointerInputFeatureTests {
                "high-resolution wheels keep their fractional ticks when the integer field truncates to zero")
         suite.expect(SmoothScrollSupport.ticks(line: -2, fixedPoint: 0) == -2,
                "a zero fixed-point field falls back to the integer line delta")
+
+        // MARK: Linear scrolling
+
+        suite.expect(ScrollWheelSupport.linesPerNotchRange.contains(ScrollWheelSupport.defaultLinesPerNotch)
+                && ScrollWheelSupport.sanitizedLinesPerNotch(0) == ScrollWheelSupport.defaultLinesPerNotch
+                && ScrollWheelSupport.sanitizedLinesPerNotch(-4)
+                    == ScrollWheelSupport.linesPerNotchRange.lowerBound
+                && ScrollWheelSupport.sanitizedLinesPerNotch(500)
+                    == ScrollWheelSupport.linesPerNotchRange.upperBound,
+               "lines per notch clamps to its range and an unset value means the default")
+        suite.expect(ScrollWheelSupport.linearLines(ticks: 1, linesPerNotch: 3) == 3
+                && ScrollWheelSupport.linearLines(ticks: 5, linesPerNotch: 3) == 3
+                && ScrollWheelSupport.linearLines(ticks: -4, linesPerNotch: 3) == -3,
+               "an accelerated wheel event is capped at one notch, whichever way it turns")
+        suite.expect(ScrollWheelSupport.linearLines(ticks: 0.25, linesPerNotch: 4) == 1
+                && ScrollWheelSupport.linearLines(ticks: 0, linesPerNotch: 3) == 0
+                && ScrollWheelSupport.linearLines(ticks: .nan, linesPerNotch: 3) == 0,
+               "a high-resolution fraction of a notch keeps its share and nothing invents movement")
+        suite.expect(ScrollWheelSupport.continuousTicks(fixedPointDelta: 2, pointDelta: 30) == 3
+                && ScrollWheelSupport.continuousTicks(fixedPointDelta: 2, pointDelta: 0) == 2,
+               "a continuous wheel's notch count reads from the points apps see, then the fixed-point lines")
+        let fastNotch = ScrollWheelSupport.linearDelta(
+            ScrollWheelAxisDelta(line: 3, point: 30, fixedPoint: 3),
+            isContinuous: false, linesPerNotch: 3, carry: 0)
+        // A slow notch as a plain Bluetooth wheel sends it: macOS has shrunk it
+        // to a tenth of a line and one point, while its line count reads one.
+        let slowNotch = ScrollWheelSupport.linearDelta(
+            ScrollWheelAxisDelta(line: -1, point: -1, fixedPoint: -0.1),
+            isContinuous: false, linesPerNotch: 3, carry: 0)
+        suite.expect(fastNotch.delta.line == 3 && fastNotch.carry == 0 && slowNotch.delta.line == -3,
+               "a fast discrete notch and a slow one are written back as the same lines")
+        suite.expect(ScrollWheelSupport.discreteTicks(line: 1, fixedPoint: 0.1, point: 1) == 1
+                && ScrollWheelSupport.discreteTicks(line: -7, fixedPoint: -7.3, point: -73) == -1
+                && ScrollWheelSupport.discreteTicks(line: 0, fixedPoint: 0.25, point: 2) == 0.25
+                && ScrollWheelSupport.discreteTicks(line: 0, fixedPoint: 0, point: 10) == 1
+                && ScrollWheelSupport.discreteTicks(line: 0, fixedPoint: .nan, point: 0) == 0,
+               "a notch uses its line count, then its fraction, then points when the driver leaves both empty")
+        let pointOnlyNotch = ScrollWheelSupport.linearDelta(
+            ScrollWheelAxisDelta(line: 0, point: 10, fixedPoint: 0),
+            isContinuous: false, linesPerNotch: 3, carry: 0)
+        suite.expect(pointOnlyNotch.delta.line == 3 && pointOnlyNotch.carry == 0,
+                     "a discrete point-only wheel event is not discarded")
+        var fractionCarry = 0.0
+        var fractionLines: Int64 = 0
+        for _ in 0..<4 {
+            let part = ScrollWheelSupport.linearDelta(
+                ScrollWheelAxisDelta(line: 0, point: 0, fixedPoint: 0.25),
+                isContinuous: false, linesPerNotch: 3, carry: fractionCarry)
+            fractionCarry = part.carry
+            fractionLines += part.delta.line
+        }
+        suite.expect(fractionLines == 3 && fractionCarry == 0,
+               "four quarter-notch events from a high-resolution wheel add up to exactly one notch")
+        let reversedNotch = ScrollWheelSupport.linearDelta(
+            ScrollWheelAxisDelta(line: -1, point: 0, fixedPoint: -1),
+            isContinuous: false, linesPerNotch: 3, carry: 0.75)
+        suite.expect(reversedNotch.delta.line == -3 && reversedNotch.carry == 0,
+               "a reversal drops the fraction the other direction left behind")
+        let continuousNotch = ScrollWheelSupport.linearDelta(
+            ScrollWheelAxisDelta(line: 0, point: 40, fixedPoint: 4),
+            isContinuous: true, linesPerNotch: 3, carry: 0)
+        suite.expect(continuousNotch.delta == ScrollWheelAxisDelta(line: 3, point: 30, fixedPoint: 3)
+                && continuousNotch.carry == 0,
+               "a continuous wheel event gets all three fields, measured in whole points")
+        suite.expect(SmoothScrollSupport.linearContinuousDistance(
+                fixedPointDelta: 4, pointDelta: 40,
+                step: Double(SmoothScrollSupport.defaultStep), linesPerNotch: 3)
+                == SmoothScrollSupport.continuousDistance(
+                    fixedPointDelta: 3, pointDelta: 0, step: Double(SmoothScrollSupport.defaultStep)),
+               "the glide measures a linear notch as its lines, not the driver's accelerated points")
+        let uninstalledInverter = ScrollDirectionPreferences(isAvailable: { $0 != .scrollInverter },
+                                                             boolFor: { _ in true },
+                                                             stringFor: { _ in nil })
+        suite.expect(!uninstalledInverter.invertVertical && !uninstalledInverter.invertHorizontal,
+               "an uninstalled inverter flips nothing even with its switches left on")
+        let linearName = "com.vorssaint.tests.linear-lines.\(UUID().uuidString)"
+        let linearDefaults = UserDefaults(suiteName: linearName)!
+        defer { linearDefaults.removePersistentDomain(forName: linearName) }
+        var exceptionChecks = 0
+        let excepted = { () -> Bool in exceptionChecks += 1; return true }
+        let allowed = { () -> Bool in exceptionChecks += 1; return false }
+        linearDefaults.set(false, forKey: DefaultsKey.linearScrollEnabled)
+        suite.expect(ScrollWheelSupport.linearLinesPerNotch(defaults: linearDefaults, isAvailable: true,
+                                                           isExcepted: excepted) == nil
+                        && exceptionChecks == 0,
+               "linear scrolling switched off never asks the exception list")
+        linearDefaults.set(true, forKey: DefaultsKey.linearScrollEnabled)
+        linearDefaults.set(5, forKey: DefaultsKey.linearScrollLines)
+        suite.expect(ScrollWheelSupport.linearLinesPerNotch(defaults: linearDefaults, isAvailable: false,
+                                                           isExcepted: allowed) == nil,
+               "an uninstalled feature caps nothing even with its switch left on")
+        suite.expect(ScrollWheelSupport.linearLinesPerNotch(defaults: linearDefaults, isAvailable: true,
+                                                           isExcepted: excepted) == nil,
+               "an app on linear scrolling's own list is left out of the cap")
+        suite.expect(ScrollWheelSupport.linearLinesPerNotch(defaults: linearDefaults, isAvailable: true,
+                                                           isExcepted: allowed) == 5,
+               "both wheel taps read the same lines per notch while linear scrolling applies")
         var smoothEngine = SmoothScrollSupport.Engine()
         smoothEngine.add(vertical: 40, horizontal: 0)
         suite.expect(smoothEngine.remainingVertical == 40,
                "one wheel tick queues one step of glide")
+        var scrollTarget = SmoothScrollSupport.TargetLatch()
+        let firstScrollTarget = SmoothScrollSupport.Target(
+            point: CGPoint(x: 120, y: 240), processID: 41, windowNumber: 100)
+        let nextScrollTarget = SmoothScrollSupport.Target(
+            point: CGPoint(x: 900, y: 600), processID: 42, windowNumber: 200)
+        suite.expect(scrollTarget.update(firstScrollTarget)
+                && !scrollTarget.update(firstScrollTarget) && scrollTarget.target == firstScrollTarget,
+               "wheel input at the same target can extend the existing glide")
+        suite.expect(scrollTarget.update(nextScrollTarget) && scrollTarget.target == nextScrollTarget,
+               "fresh wheel input elsewhere replaces the old glide target immediately")
+        scrollTarget.reset()
+        suite.expect(scrollTarget.target == nil,
+               "a finished or cancelled glide releases its target")
         smoothEngine.add(vertical: 80, horizontal: 20)
         suite.expect(smoothEngine.remainingVertical == 120 && smoothEngine.remainingHorizontal == 20,
                "same-direction input adds to what is left on each axis")
@@ -573,6 +905,64 @@ enum PointerInputFeatureTests {
         suite.expect(SmoothScrollSupport.sanitizedResponse(-1) == SmoothScrollSupport.responseRange.lowerBound
                 && SmoothScrollSupport.sanitizedResponse(500) == SmoothScrollSupport.responseRange.upperBound,
                "response clamps damaged preferences to its range")
+        suite.expect(SmoothScrollSupport.defaultCoast == 0,
+               "coast ships off so every upgrade keeps the exact shipped curve")
+        suite.expect(SmoothScrollSupport.sanitizedCoast(-1) == SmoothScrollSupport.coastRange.lowerBound
+                && SmoothScrollSupport.sanitizedCoast(500) == SmoothScrollSupport.coastRange.upperBound,
+               "coast clamps damaged preferences to its range")
+        suite.expect(SmoothScrollSupport.frameDelta(
+            remaining: 100,
+            elapsed: SmoothScrollSupport.frameInterval,
+            response: SmoothScrollSupport.defaultResponse,
+            coast: SmoothScrollSupport.defaultCoast
+        ) == defaultFrameDelta,
+               "zero coast emits exactly the shipped first frame")
+        // Coast must slow only the landing. A notch glided at zero coast has
+        // to match the shipped engine frame for frame, and at full coast the
+        // first frame must stay the shipped one while the glide lasts longer.
+        func notchFrames(coast: Int?) -> [Double] {
+            var engine = SmoothScrollSupport.Engine()
+            engine.add(vertical: 40, horizontal: 0)
+            var frames: [Double] = []
+            while engine.isActive && frames.count < 600 {
+                let frame = coast.map {
+                    engine.advance(elapsed: SmoothScrollSupport.frameInterval,
+                                   response: SmoothScrollSupport.defaultResponse, coast: $0)
+                } ?? engine.advance(elapsed: SmoothScrollSupport.frameInterval,
+                                    response: SmoothScrollSupport.defaultResponse)
+                frames.append(frame.vertical)
+            }
+            return frames
+        }
+        let shippedNotch = notchFrames(coast: nil)
+        let fullCoastNotch = notchFrames(coast: SmoothScrollSupport.coastRange.upperBound)
+        suite.expect(notchFrames(coast: SmoothScrollSupport.defaultCoast) == shippedNotch,
+               "zero coast glides a notch exactly like the shipped engine")
+        suite.expect(fullCoastNotch.first == shippedNotch.first
+                && fullCoastNotch.count >= shippedNotch.count * 3 / 2
+                && abs(fullCoastNotch.reduce(0, +) - 40) < 0.000001,
+               "full coast keeps the first frame and lands the same notch later")
+        // The landing slows gradually rather than dropping to a flat crawl.
+        suite.expect(zip(fullCoastNotch.dropLast(), fullCoastNotch.dropFirst().dropLast())
+                .allSatisfy { $0 >= $1 - 0.000001 },
+               "full coast never speeds back up before the glide lands")
+        var reboundEngine = SmoothScrollSupport.Engine()
+        reboundEngine.add(vertical: 40, horizontal: 0)
+        for _ in 0..<10 {
+            _ = reboundEngine.advance(elapsed: SmoothScrollSupport.frameInterval,
+                                      response: SmoothScrollSupport.defaultResponse,
+                                      coast: SmoothScrollSupport.coastRange.upperBound)
+        }
+        let remainingBeforeTick = reboundEngine.remainingVertical
+        reboundEngine.add(vertical: 40, horizontal: 0)
+        let freshTick = reboundEngine.advance(elapsed: SmoothScrollSupport.frameInterval,
+                                              response: SmoothScrollSupport.defaultResponse,
+                                              coast: SmoothScrollSupport.coastRange.upperBound)
+        suite.expect(abs(freshTick.vertical - SmoothScrollSupport.frameDelta(
+                    remaining: remainingBeforeTick + 40,
+                    elapsed: SmoothScrollSupport.frameInterval,
+                    response: SmoothScrollSupport.defaultResponse)) < 0.000001,
+               "a tick during a coasting landing answers at the shipped pace again")
         suite.expect(Defaults.registeredDefaults[DefaultsKey.smoothScrollEnabled] as? Bool == false,
                "smooth scrolling ships off by default")
         suite.expect(Defaults.registeredDefaults[DefaultsKey.scrollInverterHorizontalEnabled] as? Bool == false,
@@ -585,6 +975,10 @@ enum PointerInputFeatureTests {
                 == SmoothScrollSupport.defaultResponse
                 && SettingsBackupSupport.exportKeys().contains(DefaultsKey.smoothScrollResponse),
                "smooth scrolling response registers its default and follows settings backups")
+        suite.expect(Defaults.registeredDefaults[DefaultsKey.smoothScrollCoast] as? Int
+                == SmoothScrollSupport.defaultCoast
+                && SettingsBackupSupport.exportKeys().contains(DefaultsKey.smoothScrollCoast),
+               "smooth scrolling coast registers its default and follows settings backups")
 
         var sixtyHertzEngine = SmoothScrollSupport.Engine()
         var oneTwentyHertzEngine = SmoothScrollSupport.Engine()
@@ -618,25 +1012,128 @@ enum PointerInputFeatureTests {
                 && abs(sixtyHertzEngine.remainingHorizontal - oneTwentyHertzEngine.remainingHorizontal) < 0.000001,
                "equal elapsed time produces the same glide at 60 and 120 Hz")
 
+        // Full coast still travels every pixel the wheel asked for, on either
+        // cadence: the curve only stretches the response time.
+        var coastSixtyHertzEngine = SmoothScrollSupport.Engine()
+        var coastOneTwentyHertzEngine = SmoothScrollSupport.Engine()
+        coastSixtyHertzEngine.add(vertical: 80, horizontal: -80)
+        coastOneTwentyHertzEngine.add(vertical: 80, horizontal: -80)
+        var coastSixtyHertzTravelled = SmoothScrollSupport.Axes(vertical: 0, horizontal: 0)
+        var coastOneTwentyHertzTravelled = SmoothScrollSupport.Axes(vertical: 0, horizontal: 0)
+        for _ in 0..<600 {
+            let frame = coastSixtyHertzEngine.advance(
+                elapsed: 1.0 / 60.0,
+                response: SmoothScrollSupport.defaultResponse,
+                coast: SmoothScrollSupport.coastRange.upperBound
+            )
+            coastSixtyHertzTravelled = SmoothScrollSupport.Axes(
+                vertical: coastSixtyHertzTravelled.vertical + frame.vertical,
+                horizontal: coastSixtyHertzTravelled.horizontal + frame.horizontal
+            )
+            if frame.finished { break }
+        }
+        for _ in 0..<1200 {
+            let frame = coastOneTwentyHertzEngine.advance(
+                elapsed: 1.0 / 120.0,
+                response: SmoothScrollSupport.defaultResponse,
+                coast: SmoothScrollSupport.coastRange.upperBound
+            )
+            coastOneTwentyHertzTravelled = SmoothScrollSupport.Axes(
+                vertical: coastOneTwentyHertzTravelled.vertical + frame.vertical,
+                horizontal: coastOneTwentyHertzTravelled.horizontal + frame.horizontal
+            )
+            if frame.finished { break }
+        }
+        suite.expect(!coastSixtyHertzEngine.isActive && !coastOneTwentyHertzEngine.isActive
+                && abs(coastSixtyHertzTravelled.vertical - 80) < 0.001
+                && abs(coastSixtyHertzTravelled.horizontal + 80) < 0.001
+                && abs(coastOneTwentyHertzTravelled.vertical - 80) < 0.001
+                && abs(coastOneTwentyHertzTravelled.horizontal + 80) < 0.001,
+               "a full-coast glide lands on the full wheel distance at 60 and 120 Hz")
+
         suite.expect(FocusFollowsMouseSupport.sanitizedDelay(0)
                 == FocusFollowsMouseSupport.delayRange.lowerBound
-                && FocusFollowsMouseSupport.sanitizedDelay(2_000)
+                && FocusFollowsMouseSupport.sanitizedDelay(4_000)
                 == FocusFollowsMouseSupport.delayRange.upperBound,
                "focus follows mouse clamps a damaged delay preference")
+        for delay in [100, 250, 1_000, 2_000, 2_500, 3_000] {
+            suite.expect(FocusFollowsMouseSupport.sanitizedDelay(delay) == delay,
+                   "focus follows mouse preserves a supported delay of \(delay) ms")
+        }
         suite.expect(!FocusFollowsMouseSupport.shouldActivate(
-            targetWindowID: 42, focusedWindowID: nil, targetAppIsFrontmost: true),
+            targetWindowID: 42, focusedWindowID: nil, focusedWindowBlocksTarget: false,
+            focusedWindowSharesRoot: false, targetAppIsFrontmost: true),
                "hover leaves the active app alone when its focused window cannot be read")
         suite.expect(!FocusFollowsMouseSupport.shouldActivate(
-            targetWindowID: 42, focusedWindowID: 42, targetAppIsFrontmost: true),
+            targetWindowID: 42, focusedWindowID: 42, focusedWindowBlocksTarget: false,
+            focusedWindowSharesRoot: false, targetAppIsFrontmost: true),
                "hover does not reactivate the app's focused window")
         suite.expect(FocusFollowsMouseSupport.shouldActivate(
-            targetWindowID: 42, focusedWindowID: 43, targetAppIsFrontmost: true),
+            targetWindowID: 42, focusedWindowID: 43, focusedWindowBlocksTarget: false,
+            focusedWindowSharesRoot: false, targetAppIsFrontmost: true),
                "hover can still switch to another window within the active app")
+        suite.expect(!FocusFollowsMouseSupport.shouldActivate(
+            targetWindowID: 42, focusedWindowID: 43, focusedWindowBlocksTarget: true,
+            focusedWindowSharesRoot: false, targetAppIsFrontmost: true),
+               "hover leaves focus on a sheet or modal window that blocks the hovered window")
+        suite.expect(!FocusFollowsMouseSupport.shouldActivate(
+            targetWindowID: 42, focusedWindowID: 43, focusedWindowBlocksTarget: false,
+            focusedWindowSharesRoot: true, targetAppIsFrontmost: true),
+               "hover keeps focus within a window and the suggestion list or popover it holds")
         for focusedWindowID: CGWindowID? in [nil, 42, 43] {
-            suite.expect(FocusFollowsMouseSupport.shouldActivate(
-                targetWindowID: 42, focusedWindowID: focusedWindowID, targetAppIsFrontmost: false),
-                   "hover can activate a background app regardless of its last focused window")
+            for focusedWindowBlocksTarget in [false, true] {
+                for focusedWindowSharesRoot in [false, true] {
+                    suite.expect(FocusFollowsMouseSupport.shouldActivate(
+                        targetWindowID: 42, focusedWindowID: focusedWindowID,
+                        focusedWindowBlocksTarget: focusedWindowBlocksTarget,
+                        focusedWindowSharesRoot: focusedWindowSharesRoot, targetAppIsFrontmost: false),
+                           "hover can activate a background app regardless of its last focused window")
+                }
+            }
         }
+        // Issue #4939: a window that was just closed still fades out under
+        // the pointer, and only its app's window list already leaves it out.
+        var listLookups = 0
+        let appLists = { (listed: Bool) in { () -> Bool in listLookups += 1; return listed } }
+        suite.expect(!FocusFollowsMouseSupport.followsWindow(
+            targetWindowID: 42, focusedWindowID: 43, appListsTarget: appLists(false)),
+               "hover leaves alone a window its app no longer lists, such as one that was just closed")
+        suite.expect(!FocusFollowsMouseSupport.followsWindow(
+            targetWindowID: 42, focusedWindowID: nil, appListsTarget: appLists(false)),
+               "hover leaves an unlisted window alone when the app names no focused window either")
+        suite.expect(FocusFollowsMouseSupport.followsWindow(
+            targetWindowID: 42, focusedWindowID: 43, appListsTarget: appLists(true)) && listLookups == 3,
+               "hover follows a window its app lists, and asks for the list whenever another window has focus")
+        suite.expect(FocusFollowsMouseSupport.followsWindow(
+            targetWindowID: 42, focusedWindowID: 42, appListsTarget: appLists(false)) && listLookups == 3,
+               "the app's own focused window is followed without reading the window list")
+        // Chrome in full screen: browser 1, toolbar overlay 2 attached to it,
+        // address bar suggestions 3 attached to the overlay, find bar 4
+        // attached to the browser; window 5 is a second browser window.
+        let parentWindows: [CGWindowID: CGWindowID] = [2: 1, 3: 2, 4: 1, 7: 8, 8: 7]
+        let rootWindowID = { (windowID: CGWindowID) in
+            FocusFollowsMouseSupport.rootWindowID(of: windowID) { parentWindows[$0] }
+        }
+        suite.expect(rootWindowID(3) == 1 && rootWindowID(2) == 1 && rootWindowID(4) == 1 && rootWindowID(1) == 1,
+               "child windows lead back to the window they hang from, through an overlay in between")
+        suite.expect(rootWindowID(5) == 5 && rootWindowID(5) != rootWindowID(3),
+               "another top-level window of the same app keeps a root of its own")
+        suite.expect([7, 8].contains(rootWindowID(7)),
+               "a cycle in reported parents ends the walk instead of hanging hover")
+        suite.expect(FocusFollowsMouseSupport.rootWindowID(of: 9) { _ in kCGNullWindowID } == 9,
+               "a null parent means the window is attached to nothing")
+        suite.expect(FocusFollowsMouseSupport.shouldRestoreFocus(
+            to: 42, reportedFocusedWindowID: 42, appIsFrontmost: true),
+               "a canceled handoff gives focus back to the window that still holds it")
+        suite.expect(!FocusFollowsMouseSupport.shouldRestoreFocus(
+            to: 42, reportedFocusedWindowID: nil, appIsFrontmost: true),
+               "a canceled handoff restores nothing when the focused window cannot be read")
+        suite.expect(!FocusFollowsMouseSupport.shouldRestoreFocus(
+            to: 42, reportedFocusedWindowID: 43, appIsFrontmost: true),
+               "a canceled handoff leaves focus on a window the user clicked")
+        suite.expect(!FocusFollowsMouseSupport.shouldRestoreFocus(
+            to: 42, reportedFocusedWindowID: 42, appIsFrontmost: false),
+               "a canceled handoff leaves focus alone once another app is in front")
         var focusFollowsMouseState = FocusFollowsMouseState()
         suite.expect(!focusFollowsMouseState.hasPendingEvaluation,
                "focus follows mouse starts without work to poll")
@@ -667,12 +1164,97 @@ enum PointerInputFeatureTests {
         focusFollowsMouseState.reset()
         suite.expect(focusFollowsMouseState.point == nil && !focusFollowsMouseState.hasPendingEvaluation,
                "space and wake resets discard the old pointer target")
+        var dwellState = FocusFollowsMouseState()
+        dwellState.recordMovement(to: CGPoint(x: 10, y: 10), at: 20, windowID: 1)
+        dwellState.recordMovement(to: CGPoint(x: 30, y: 10), at: 20.2, windowID: 1)
+        let dwellFocus = dwellState.nextEvaluation(at: 20.25, delayMilliseconds: 250)
+        suite.expect(dwellFocus?.point == CGPoint(x: 30, y: 10),
+               "without a raise, moving within a window does not restart the delay")
+        dwellState.recordMovement(to: CGPoint(x: 50, y: 10), at: 20.3, windowID: 1)
+        suite.expect(!dwellState.hasPendingEvaluation && dwellFocus.map(dwellState.isCurrent) == true,
+               "without a raise, moving within a window neither asks again nor cancels the lookup")
+        if let dwellFocus { dwellState.finishEvaluation(dwellFocus, succeeded: true) }
+        dwellState.recordMovement(to: CGPoint(x: 60, y: 10), at: 20.35, windowID: 1)
+        suite.expect(!dwellState.hasPendingEvaluation
+                && dwellState.nextEvaluation(at: 20.38, delayMilliseconds: 250) == nil,
+               "a completed focus needs no further lookup while the pointer stays in its window")
+        dwellState.recordMovement(to: CGPoint(x: 70, y: 10), at: 20.4, windowID: 2)
+        suite.expect(dwellState.nextEvaluation(at: 20.6, delayMilliseconds: 250) == nil
+                && dwellState.nextEvaluation(at: 20.65, delayMilliseconds: 250)?.point
+                    == CGPoint(x: 70, y: 10),
+               "without a raise, entering another window restarts the delay")
+
+        var cancelledFocusState = FocusFollowsMouseState()
+        cancelledFocusState.recordMovement(to: CGPoint(x: 10, y: 10), at: 30, windowID: 1)
+        let cancelledFocus = cancelledFocusState.nextEvaluation(at: 30.3, delayMilliseconds: 250)
+        if let cancelledFocus { cancelledFocusState.finishEvaluation(cancelledFocus, succeeded: false) }
+        suite.expect(cancelledFocus != nil && !cancelledFocusState.hasPendingEvaluation
+                && cancelledFocusState.nextEvaluation(at: 31, delayMilliseconds: 250) == nil,
+               "a failed lookup or canceled handoff does not poll again without movement")
+        cancelledFocusState.recordMovement(to: CGPoint(x: 20, y: 10), at: 31, windowID: 1)
+        suite.expect(cancelledFocusState.hasPendingEvaluation
+                && cancelledFocusState.nextEvaluation(at: 31.1, delayMilliseconds: 250) == nil,
+               "movement in the same window rearms a canceled focus with a fresh delay")
+        let retriedFocus = cancelledFocusState.nextEvaluation(at: 31.3, delayMilliseconds: 250)
+        suite.expect(retriedFocus?.point == CGPoint(x: 20, y: 10)
+                && cancelledFocus.map(cancelledFocusState.isCurrent) == false
+                && retriedFocus.map(cancelledFocusState.isCurrent) == true,
+               "retrying a canceled focus uses the latest pointer and rejects the old attempt")
+
+        var movingFocusState = FocusFollowsMouseState()
+        movingFocusState.recordMovement(to: CGPoint(x: 10, y: 10), at: 40, windowID: 1)
+        let movingFocus = movingFocusState.nextEvaluation(at: 40.3, delayMilliseconds: 250)
+        movingFocusState.recordMovement(to: CGPoint(x: 20, y: 10), at: 40.4, windowID: 1)
+        movingFocusState.recordMovement(to: CGPoint(x: 30, y: 10), at: 40.5, windowID: 1)
+        suite.expect(movingFocusState.nextEvaluation(at: 40.6, delayMilliseconds: 250) == nil,
+               "movement during a focus lookup never launches another lookup alongside it")
+        if let movingFocus { movingFocusState.finishEvaluation(movingFocus, succeeded: false) }
+        suite.expect(movingFocusState.hasPendingEvaluation
+                && movingFocusState.nextEvaluation(at: 40.7, delayMilliseconds: 250) == nil,
+               "canceling a lookup preserves movement that arrived while it was running")
+        let movedRetry = movingFocusState.nextEvaluation(at: 40.8, delayMilliseconds: 250)
+        suite.expect(movedRetry?.point == CGPoint(x: 30, y: 10)
+                && movedRetry.map(movingFocusState.isCurrent) == true,
+               "movement during a canceled handoff retries with the latest position after its delay")
+        let retryInFlight = movingFocusState
+        if let movingFocus {
+            movingFocusState.finishEvaluation(movingFocus, succeeded: true)
+            movingFocusState.finishEvaluation(movingFocus, succeeded: false)
+        }
+        suite.expect(movingFocusState == retryInFlight,
+               "late completion from an older focus attempt cannot finish or cancel its replacement")
+
+        movingFocusState.recordMovement(to: CGPoint(x: 70, y: 10), at: 41, windowID: 2)
+        let nextWindowState = movingFocusState
+        if let movedRetry { movingFocusState.finishEvaluation(movedRetry, succeeded: false) }
+        suite.expect(movingFocusState == nextWindowState && movingFocusState.hasPendingEvaluation,
+               "canceling an old window lookup leaves the new window's delay intact")
+        let beforeStop = movingFocusState.nextEvaluation(at: 41.3, delayMilliseconds: 250)
+        movingFocusState.reset()
+        if let beforeStop { movingFocusState.finishEvaluation(beforeStop, succeeded: false) }
+        suite.expect(beforeStop != nil && movingFocusState.point == nil
+                && !movingFocusState.hasPendingEvaluation,
+               "a canceled handoff after stop or reset cannot rearm focus work")
+        var longDelayFocusState = FocusFollowsMouseState()
+        longDelayFocusState.recordMovement(to: CGPoint(x: 40, y: 70), at: 20)
+        suite.expect(longDelayFocusState.nextEvaluation(at: 21, delayMilliseconds: 3_000) == nil
+                && longDelayFocusState.nextEvaluation(at: 22.99, delayMilliseconds: 3_000) == nil
+                && longDelayFocusState.hasPendingEvaluation,
+               "a three-second focus delay does not activate the window early")
+        suite.expect(longDelayFocusState.nextEvaluation(at: 23, delayMilliseconds: 3_000)?.point
+                == CGPoint(x: 40, y: 70),
+               "a three-second focus delay evaluates the window once the full delay passes")
         suite.expect(Defaults.registeredDefaults[DefaultsKey.focusFollowsMouseEnabled] as? Bool == false
                 && Defaults.registeredDefaults[DefaultsKey.focusFollowsMouseDelay] as? Int
                     == FocusFollowsMouseSupport.defaultDelayMilliseconds,
                "focus follows mouse ships off with a safe delay")
         suite.expect(SettingsBackupSupport.exportKeys().contains(DefaultsKey.focusFollowsMouseDelay),
                "focus follows mouse preferences follow settings backups")
+        suite.expect(Defaults.registeredDefaults[DefaultsKey.focusFollowsMouseRaise] as? Bool == true
+                && Defaults.registeredDefaults[DefaultsKey.focusFollowsMouseWaitForStop] as? Bool == true
+                && SettingsBackupSupport.exportKeys().contains(DefaultsKey.focusFollowsMouseRaise)
+                && SettingsBackupSupport.exportKeys().contains(DefaultsKey.focusFollowsMouseWaitForStop),
+               "focus follows mouse keeps raising and waiting for the pointer to stop by default, and backs up both")
         let focusFollowsMouseServiceSource = (try? String(
             contentsOfFile: "Sources/Vorssaint/Services/FocusFollowsMouse/FocusFollowsMouseService.swift",
             encoding: .utf8)) ?? ""
@@ -696,6 +1278,24 @@ enum PointerInputFeatureTests {
         suite.expect(focusFollowsMouseServiceSource.contains(
                 "!SpaceWindowBridge.isParkedOnHiddenSpace(target.windowID)"),
                "focus follows mouse never hands a window on a hidden Space to the activator, which would travel")
+        suite.expect(focusFollowsMouseServiceSource.contains(
+                "WindowActivator.supersedePendingActivations(for: target.processID)"),
+               "focus without raise stops the passes a switcher jump left pending, as the raising path does")
+        suite.expect(focusFollowsMouseServiceSource.contains("guard FocusFollowsMouseSupport.followsWindow(")
+                && focusFollowsMouseServiceSource.contains(
+                    "targetWindowID: windowID, focusedWindowID: focusedWindowID,")
+                && focusFollowsMouseServiceSource.contains(
+                    "appListsTarget: { AXWindowResolver.element(for: windowID, in: application) != nil })"),
+               "hover asks the app's window list for the hovered window before it names a target")
+        // Issue #3231: the hovered window and the focused one are compared by
+        // the window each hangs from, as the window server reports it.
+        suite.expect(focusFollowsMouseServiceSource.contains(
+                "focusedWindowSharesRoot: target.focusedWindowSharesRoot,")
+                && focusFollowsMouseServiceSource.contains(
+                    "$0 != windowID && Self.rootWindowID(of: $0) == Self.rootWindowID(of: windowID)")
+                && focusFollowsMouseServiceSource.contains(
+                    "parentWindowID: SpaceWindowBridge.parentWindowID(of:)"),
+               "hover asks the window server whether the hovered and focused windows hang from the same window")
 
         // A wheel that reports continuously already measures in points, and
         // that field is the one to trust; the line field only fills in for a
@@ -1052,6 +1652,8 @@ enum PointerInputFeatureTests {
         suite.expect(WindowDirectionalGestureSupport.shouldApplyKeyboardManualOverride(isAutorepeat: false),
                "a distinct Space, Return, or Up tap still maximizes while the ring is open")
 
+        MiddleClickTrackpadContract.run(suite)
+
         // MARK: Middle click tap (issue #161)
 
         suite.expect(Defaults.sanitizedMiddleClickTapFingers(3) == 3
@@ -1106,6 +1708,60 @@ enum PointerInputFeatureTests {
                                                  positionUnavailable: false, systemDragGestureEnabled: true,
                                                  tapFingers: 3),
                "three-finger tap stands down while the system drag gesture owns it")
+        suite.expect(MiddleClickSupport.radialMenuTapFingers(radialMenuWantsTap: true, middleClickTapFingers: 0) == 4
+                && MiddleClickSupport.radialMenuTapFingers(radialMenuWantsTap: true, middleClickTapFingers: 3) == 4
+                && MiddleClickSupport.radialMenuTapFingers(radialMenuWantsTap: false, middleClickTapFingers: 0) == 0,
+               "a radial menu wheel that asks for the tap gets four fingers, beside a three-finger middle click")
+        suite.expect(MiddleClickSupport.radialMenuTapFingers(radialMenuWantsTap: true, middleClickTapFingers: 4) == 0,
+               "a middle click already on four fingers keeps them")
+        let tapWheel = RadialMenuProfile(name: "Tap", trackpadTap: true)
+        let legacyWheel = Data(#"[{"name":"Old","shortcut":"","mouseButton":"off","items":[]}]"#.utf8)
+        suite.expect(RadialMenuSupport.decodeProfiles(RadialMenuSupport.encodeProfiles([tapWheel])).first?.trackpadTap == true
+                && RadialMenuSupport.decodeProfiles(legacyWheel).first?.trackpadTap == false,
+               "the trackpad tap is saved with its wheel and off for wheels saved before it")
+        suite.expect(RadialMenuSupport.needsAccessibility([tapWheel]),
+               "a wheel opened by the trackpad tap needs the event tap's Accessibility permission")
+        let shortcutTapWheel = RadialMenuProfile(
+            name: "Tap", shortcut: "cmd+shift+space",
+            items: [RadialMenuItem(kind: .app, payload: "/System/Library/CoreServices/Finder.app")],
+            trackpadTap: true)
+        let copiedWheel = shortcutTapWheel.duplicate(named: "Tap 2")
+        suite.expect(copiedWheel.id != shortcutTapWheel.id && copiedWheel.name == "Tap 2"
+                && copiedWheel.items == shortcutTapWheel.items
+                && copiedWheel.shortcut.isEmpty && !copiedWheel.trackpadTap,
+               "a duplicated wheel keeps the actions but leaves the shortcut and the trackpad tap to the original")
+        // #2614: a wheel picked in Settings opens only from its own triggers.
+        suite.expect(RadialMenuSupport.hasTrigger(shortcutTapWheel)
+                && RadialMenuSupport.hasTrigger(RadialMenuProfile(shortcut: GlobalShortcut.radialMenuDefault.storageValue))
+                && RadialMenuSupport.hasTrigger(RadialMenuProfile(mouseButton: RadialMenuMouseTrigger.button(4).rawValue))
+                && RadialMenuSupport.hasTrigger(tapWheel),
+               "a shortcut, a mouse button or the trackpad tap each open a wheel")
+        suite.expect(!RadialMenuSupport.hasTrigger(copiedWheel)
+                && !RadialMenuSupport.hasTrigger(RadialMenuProfile(shortcut: "not a shortcut",
+                                                                   mouseButton: RadialMenuMouseTrigger.off.rawValue)),
+               "a wheel without a shortcut, a mouse button or the tap has nothing that opens it")
+        // A button opens only the first wheel that has it, so a second wheel
+        // on the same button would hide the caption and still never open.
+        let forwardWheel = RadialMenuProfile(name: "Forward", mouseButton: RadialMenuMouseTrigger.forward.rawValue)
+        let copiedForwardWheel = forwardWheel.duplicate(named: "Forward 2")
+        suite.expect(RadialMenuMouseTrigger.sanitized(copiedForwardWheel.mouseButton) == .off
+                && !RadialMenuSupport.hasTrigger(copiedForwardWheel),
+               "a duplicated wheel leaves the mouse button to the original, the only wheel it opens")
+        let movedButton = RadialMenuSupport.assigning(mouseButton: RadialMenuMouseTrigger.forward.rawValue,
+                                                      to: copiedWheel.id, in: [forwardWheel, copiedWheel])
+        suite.expect(movedButton.map(\.mouseButton)
+                == [RadialMenuMouseTrigger.off.rawValue, RadialMenuMouseTrigger.forward.rawValue],
+               "giving a wheel a mouse button takes it off the wheel that opened with it")
+        let otherButton = RadialMenuSupport.assigning(mouseButton: RadialMenuMouseTrigger.button(5).rawValue,
+                                                      to: copiedWheel.id, in: [forwardWheel, copiedWheel])
+        suite.expect(otherButton.map(\.mouseButton)
+                == [RadialMenuMouseTrigger.forward.rawValue, RadialMenuMouseTrigger.button(5).rawValue],
+               "a different button leaves the other wheels as they are")
+        var savedCopy = forwardWheel
+        savedCopy.id = UUID()
+        suite.expect(RadialMenuSupport.sanitizedProfiles([forwardWheel, savedCopy]).map(\.mouseButton)
+                == [RadialMenuMouseTrigger.forward.rawValue, RadialMenuMouseTrigger.off.rawValue],
+               "a button saved on two wheels stays on the first, the only one it ever opened")
         suite.expect(MiddleClickSupport.tapShouldFire(duration: 0.15, maxMovement: 0.01, maxSpreadChange: 0.01,
                                                 exceededFingerCount: false, buttonPressedDuring: false,
                                                 positionUnavailable: false, systemDragGestureEnabled: true,
@@ -1427,10 +2083,19 @@ enum PointerInputFeatureTests {
                 && MouseSpacesGestureSupport.resolved(.spaceLeft, followsDrag: false) == .spaceLeft,
                "the Space can follow the hand instead of the pointer, and the overviews never swap")
 
-        suite.expect(MouseSpacesGestureSupport.canBind(3) && MouseSpacesGestureSupport.canBind(31)
-                && !MouseSpacesGestureSupport.canBind(2) && !MouseSpacesGestureSupport.canBind(32)
-                && !MouseSpacesGestureSupport.canBind(MouseButtonShortcutSupport.sideWheelLeftInput),
-               "the drag lives on an extra button, never on a side-wheel tick there is no way to hold")
+        suite.expect(MouseSpacesGestureSupport.canBind(2) && MouseSpacesGestureSupport.canBind(3)
+                && MouseSpacesGestureSupport.canBind(31) && !MouseSpacesGestureSupport.canBind(32)
+                && !MouseSpacesGestureSupport.canBind(0) && !MouseSpacesGestureSupport.canBind(1)
+                && !MouseSpacesGestureSupport.canBind(MouseButtonShortcutSupport.sideWheelLeftInput)
+                && !MouseSpacesGestureSupport.canBind(MouseButtonShortcutSupport.sideWheelRightInput),
+               "the drag accepts middle and extra buttons, leaving primary buttons and side-wheel ticks alone")
+
+        for language in AppLanguage.allCases {
+            let strings = FeatureStrings.mouseButtons(language)
+            suite.expect(!strings.middleButtonName.isEmpty
+                    && MouseButtonShortcutSupport.buttonName(for: 2, strings: strings) == strings.middleButtonName,
+                   "the middle button has a clear name in \(language.rawValue)")
+        }
 
         suite.expect(MouseSpacesGestureSupport.boundButton(isAvailable: true, isEnabled: true, button: 4,
                                                      hasShortcut: { _ in false },
@@ -1519,7 +2184,7 @@ enum PointerInputFeatureTests {
         } ?? ""
         let mouseButtonToggleID = "toggle.\(AppFeature.mouseButtonShortcuts.rawValue)"
         suite.expect(mouseButtonToggleCode.contains("DefaultsKey.mouseButtonShortcutsEnabled")
-                && mouseButtonToggleCode.contains("feature.hubTitle(s, hub: hub)")
+                && mouseButtonToggleCode.contains("feature.hubTitle(s, hub: hub, language: language)")
                 && mouseButtonToggleCode.contains("id: \"\(mouseButtonToggleID)\""),
                "the Command Bar keeps the mouse-button shortcut row's key, title and stable id")
         suite.expect(mouseButtonToggleCode.contains("FeatureStrings.mouseButtons(language)")
@@ -1598,6 +2263,42 @@ enum PointerInputFeatureTests {
                 && engagedDefinition.contains(panelSpacesProperty),
                "the panel mouse-button row's caption, attention state, grant button and "
                    + "Manage link all read one engaged flag built from both switches")
+
+        // Issue #2896: the panel Super key link names the mapping only while
+        // the key is on with Accessibility. Without the grant nothing is
+        // mapped, so it keeps Set up… beside the warning, and a switched-off
+        // row shows no link, like the rows above. The link is the key and its
+        // key caps alone, because the sentence gets cut in a mini button at
+        // the panel width; the sentence stays the caption and tooltip.
+        let panelSuperKeyCase = menuPanelLines.firstIndex {
+            $0.trimmingCharacters(in: .whitespaces) == "case .superKey:"
+        }.map { start in
+            menuPanelLines[(start + 1)...]
+                .prefix { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("case .") }
+                .filter(isCodeLine)
+        } ?? []
+        let panelSuperKeyCode = panelSuperKeyCase.joined().filter { !$0.isWhitespace }
+        let superKeyLinkName = panelSuperKeyCode.range(
+            of: "accessoryTitle:superKeyEnabled?(permissions.accessibility?").map {
+            String(panelSuperKeyCode[$0.upperBound...].prefix { $0.isLetter || $0.isNumber || $0 == "_" })
+        } ?? ""
+        suite.expect(!superKeyLinkName.isEmpty
+                && panelSuperKeyCode.contains("accessoryTitle:superKeyEnabled?(permissions.accessibility"
+                    + "?\(superKeyLinkName):superKeyStrings.manageButton):nil,"),
+               "the panel Super key row shows its mapping link only while the key is on with "
+                   + "Accessibility, keeps Set up… without it, and shows no link while it is off")
+        let superKeyLinkDefinition = panelSuperKeyCase.first {
+            !superKeyLinkName.isEmpty && $0.contains("let \(superKeyLinkName) =")
+        }?.trimmingCharacters(in: .whitespaces) ?? ""
+        suite.expect(superKeyLinkDefinition
+                == "let \(superKeyLinkName) = \"\\(superKeyStrings.sourceLabel(superKeySource)) \\(keyCaps)\""
+                && panelSuperKeyCode.contains(
+                    "letkeyCaps=SuperKeySupport.modifiers(from:superKeyModifierStorage).keyCaps.joined()")
+                && panelSuperKeyCode.contains("letmodifierCaption=String(format:superKeyStrings.panelCaptionFormat,"
+                    + "superKeyStrings.sourceLabel(superKeySource),keyCaps)")
+                && panelSuperKeyCode.contains("caption:caption(modifierCaption,needsAccessibility:superKeyEnabled)"),
+               "the panel Super key link reads the key and its key caps without the verb, and the "
+                   + "row caption keeps the full mapping sentence: \(superKeyLinkDefinition)")
 
         // Per call site, not the last one seen: a second one added later must
         // read the switch too, and a file that lost the call entirely has to
@@ -1763,7 +2464,7 @@ enum PointerInputFeatureTests {
         suite.expect(AppFeature.superKey.enabledKeys == [DefaultsKey.superKeyEnabled]
                 && AppFeature.superKey.permissions == [.accessibility]
                 && AppFeature.superKey.group == .mouseKeyboard
-                && AppFeature.superKey.energyProfile == .keyboard,
+                && AppFeature.superKey.energyProfile == .inputs,
                "the hub knows the super key's switch and native input switching needs no Automation")
         suite.expect(FeatureVisibilitySupport.features(for: .superKey) == [.superKey]
                 && !FeatureVisibilitySupport.isPageVisible(.superKey, isAvailable: { _ in false }),
@@ -1833,6 +2534,13 @@ enum PointerInputFeatureTests {
                                               longHold: true,
                                               repeated: true) == .capsLock,
                "the input-source action switches on a quick press and reserves a hold for Caps Lock")
+        suite.expect(SuperKeySupport.hasNativeCapsLock(in: nil)
+                && SuperKeySupport.hasNativeCapsLock(in: [])
+                && SuperKeySupport.hasNativeCapsLock(in: [["HIDKeyboardModifierMappingSrc": NSNumber(value: SuperKeySource.rightCommand.usage)]])
+                && !SuperKeySupport.hasNativeCapsLock(in: [["HIDKeyboardModifierMappingSrc": NSNumber(value: SuperKeySource.capsLock.usage)]])
+                && !SuperKeySupport.hasNativeCapsLock(in: [["unrecognized": 1]])
+                && !SuperKeySupport.hasNativeCapsLock(in: "unrecognized"),
+               "a keyboard must have a native Caps Lock before its lock is cleared during repair")
         suite.expect(SuperKeySupport.nextInputSourceID(currentID: "abc",
                                                  enabledIDs: ["abc", "pinyin", "kana"]) == "pinyin"
                 && SuperKeySupport.nextInputSourceID(currentID: "kana",
@@ -2004,6 +2712,29 @@ enum PointerInputFeatureTests {
             source: .capsLock
         ) == [foreignMapping],
                "the crash guard removes only the mapping owned by the Super key")
+
+        suite.expect(SuperKeySupport.readMappings(
+            "", property: SuperKeySupport.userMappingProperty
+        ) == .noKeyboard
+            && SuperKeySupport.readMappings(
+                "RegistryID  Key  Value\n", property: SuperKeySupport.userMappingProperty
+            ) == .noKeyboard,
+            "an empty hidutil report means no keyboard yet, not a foreign mapping")
+        suite.expect(SuperKeySupport.readMappings(
+            "unexpected output", property: SuperKeySupport.userMappingProperty
+        ) == .unreadable, "an unreadable report cannot leave the service waiting for a keyboard")
+        suite.expect(SuperKeySupport.readMappings(
+            heterogeneousUserMappingReport,
+            property: SuperKeySupport.userMappingProperty
+        ) == .foreignMapping,
+            "keyboards that disagree still read as a foreign mapping")
+        suite.expect(SuperKeySupport.readMappings(
+            mappingReport, property: SuperKeySupport.userMappingProperty
+        ) == .consistent([capsMapping])
+            && SuperKeySupport.consistentMappings(
+                mappingReport, property: SuperKeySupport.userMappingProperty
+            ) == [capsMapping],
+            "a consistent report reads as one safe table, and the legacy helper keeps it")
 
         let noActionReport = """
         HIDKeyboardModifierMappingPairs = {
@@ -2184,6 +2915,24 @@ enum PointerInputFeatureTests {
         suite.expect(unmappedKeyboardState.decide(.sourceKey) == .interceptAndRemap,
                "a raw source key is intercepted while that keyboard's mapping is repaired")
 
+        var waitingState = SuperKeySupport.State()
+        let f18Down = SuperKeySupport.Event.triggerDown(
+            isRepeat: false, hasPrimaryModifiers: false, timestamp: 1)
+        let f18Repeat = SuperKeySupport.Event.triggerDown(
+            isRepeat: true, hasPrimaryModifiers: false, timestamp: 2)
+        let f18Up = SuperKeySupport.Event.triggerUp(timestamp: 3)
+        suite.expect(!waitingState.shouldCapture(f18Down, enabled: false),
+               "native F18 reaches the app while the mapping is pending")
+        waitingState.reset()
+        suite.expect(!waitingState.shouldCapture(f18Repeat, enabled: true)
+                && !waitingState.shouldCapture(f18Up, enabled: true)
+                && waitingState.shouldCapture(f18Down, enabled: true),
+               "arming after a forwarded F18 preserves its repeats and release, then captures the next press")
+        _ = waitingState.shouldCapture(f18Down, enabled: false)
+        suite.expect(waitingState.shouldCapture(f18Down, enabled: true)
+                && waitingState.shouldCapture(f18Up, enabled: true),
+               "a lost native F18 release cannot prevent capture of a fresh press")
+
         // MARK: Mouse app exceptions (issue #358)
 
         suite.expect(MouseExceptionScope.allCases.allSatisfy {
@@ -2193,6 +2942,8 @@ enum PointerInputFeatureTests {
         suite.expect(Set(MouseExceptionScope.allCases.map(\.defaultsKey)).count == MouseExceptionScope.allCases.count,
                "each feature keeps its own list, never a key shared with another")
         suite.expect(MouseExceptionScope.smoothScroll.feature == .smoothScroll
+                && MouseExceptionScope.linearScroll.feature == .linearScroll
+                && MouseExceptionScope.scrollSpeed.feature == .scrollSpeed
                 && MouseExceptionScope.scrollDirection.feature == .scrollInverter
                 && MouseExceptionScope.focusFollowsMouse.feature == .focusFollowsMouse
                 && MouseExceptionScope.navigation.feature == .mouseNavigation
@@ -2248,6 +2999,34 @@ enum PointerInputFeatureTests {
                                                       executablePath: "/opt/other/bin/java"),
                     exceptions: ["/opt/game/runtime/bin/java"]),
                "a listed program path excepts that program and no other")
+        // Java's launcher carries an Info.plist of its own, and a JVM that AWT
+        // registers reports its bundle identifier, the same one for every Java
+        // program that runtime runs: measured on this Mac, an AWT program on
+        // Temurin 25 reports net.java.openjdk.java. A runtime picked by its
+        // path is told apart by that path alone, so while a list names a path
+        // a program answers to its file as well.
+        suite.expect(MouseAppExceptionSupport.identities(bundleID: "net.java.openjdk.java",
+                                                         executablePath: "/opt/game/runtime/bin/java",
+                                                         readsPath: true)
+                == ["net.java.openjdk.java", "/opt/game/runtime/bin/java"],
+               "a program that reports a bundle identifier also answers to its file while a list names a path")
+        suite.expect(MouseAppExceptionSupport.identities(bundleID: nil,
+                                                         executablePath: "/opt/game/runtime/bin/java",
+                                                         readsPath: true) == ["/opt/game/runtime/bin/java"]
+                && MouseAppExceptionSupport.identities(bundleID: nil, executablePath: "java", readsPath: true).isEmpty
+                && MouseAppExceptionSupport.identities(bundleID: nil, executablePath: nil, readsPath: true).isEmpty,
+               "a program with no bundle identifier answers to its file, and to nothing without an absolute path")
+        var programPathWasRead = false
+        suite.expect(MouseAppExceptionSupport.identities(
+                    bundleID: "com.example.modeler",
+                    executablePath: { programPathWasRead = true; return "/Applications/Modeler.app/Contents/MacOS/Modeler" }(),
+                    readsPath: false) == ["com.example.modeler"]
+                && MouseAppExceptionSupport.identities(
+                    bundleID: nil,
+                    executablePath: { programPathWasRead = true; return "/opt/game/runtime/bin/java" }(),
+                    readsPath: false).isEmpty
+                && !programPathWasRead,
+               "a program's path is not even read while no list names a path: this runs under the event taps")
         suite.expect(InstalledApps.name(for: "/opt/game/runtime/bin/java") == "java",
                "a listed program path is shown by its file name, not the whole path")
 
@@ -2571,8 +3350,8 @@ enum PointerInputFeatureTests {
         for (index, line) in matcherLines.enumerated()
         where !line.trimmingCharacters(in: .whitespaces).hasPrefix("//")
                 && line.contains("executableURL") && line.contains(".path") {
-            if line.contains("MouseAppExceptionSupport.identity(")
-                || (index > 0 && matcherLines[index - 1].contains("MouseAppExceptionSupport.identity(")) {
+            if line.contains("MouseAppExceptionSupport.identities(")
+                || (index > 0 && matcherLines[index - 1].contains("MouseAppExceptionSupport.identities(")) {
                 resolvedMatchSites.append("MouseAppExceptions.swift:\(index + 1)")
             } else {
                 rawMatchSites.append("MouseAppExceptions.swift:\(index + 1)")
@@ -2642,6 +3421,44 @@ enum PointerInputFeatureTests {
         suite.expect(MouseAppExceptionSupport.pointerWindow(
                 in: [frontWindow], at: CGPoint(x: 380, y: 380), ownProcessID: 9) == nil,
                "a pointer outside every window resolves to nothing")
+
+        // Launchpad is drawn by the Dock above every app window (issue #3135).
+        // Only the window server's hit test tells a surface that takes the
+        // event from the Dock's screen-wide window, which lets it through.
+        let launchpadSurface = MouseAppExceptionSupport.Window(
+            frame: CGRect(x: 0, y: 0, width: 400, height: 400), layer: 27, processID: 11, number: 40)
+        let coveredWindow = MouseAppExceptionSupport.Window(
+            frame: CGRect(x: 0, y: 0, width: 400, height: 400), layer: 0, processID: 5, number: 41)
+        let ownSurface = MouseAppExceptionSupport.Window(
+            frame: CGRect(x: 0, y: 0, width: 400, height: 400), layer: 25, processID: 9, number: 42)
+        suite.expect(MouseAppExceptionSupport.pointerSurface(
+                in: [coveredWindow, launchpadSurface], receivingWindowID: 40, ownProcessID: 9) == launchpadSurface,
+               "a system surface the window server hands the event to is the pointer's surface")
+        suite.expect(MouseAppExceptionSupport.pointerSurface(
+                in: [launchpadSurface, coveredWindow], receivingWindowID: 41, ownProcessID: 9) == nil,
+               "a surface the event passes through, like the Dock's screen-wide window, is no surface")
+        suite.expect(MouseAppExceptionSupport.pointerSurface(
+                in: [ownSurface, coveredWindow], receivingWindowID: 42, ownProcessID: 9) == nil
+                && MouseAppExceptionSupport.pointerSurface(
+                    in: [launchpadSurface], receivingWindowID: nil, ownProcessID: 9) == nil
+                && MouseAppExceptionSupport.pointerSurface(
+                    in: [MouseAppExceptionSupport.Window(frame: launchpadSurface.frame, layer: 27, processID: 11)],
+                    receivingWindowID: 0, ownProcessID: 9) == nil
+                && MouseAppExceptionSupport.pointerSurface(
+                    in: [launchpadSurface], receivingWindowID: 43, ownProcessID: 9) == nil,
+               "this app's own window, no hit, a window without a number and one missing from the list are never a surface")
+        suite.expect(MouseAppExceptionSupport.surfaceIdentities(["com.apple.dock"])
+                    == ["com.apple.dock", "com.apple.launchpad.launcher"]
+                && MouseAppExceptionSupport.surfaceIdentities(["com.apple.notificationcenterui"])
+                    == ["com.apple.notificationcenterui"]
+                && MouseAppExceptionSupport.surfaceIdentities([]).isEmpty,
+               "the Dock's surfaces also answer to Launchpad, which only asks the Dock to draw its grid")
+        suite.expect(MouseAppExceptionSupport.windows(from: [[
+                    kCGWindowBounds as String: ["X": 0, "Y": 0, "Width": 10, "Height": 10],
+                    kCGWindowLayer as String: 20,
+                    kCGWindowOwnerPID as String: 11,
+                    kCGWindowNumber as String: 77]]).first?.number == 77,
+               "a listed window keeps the number the hit test names it by")
 
         suite.expect(MouseAppExceptionSupport.cacheHolds(region: frontWindow.frame, resolvedPoint: pointer,
                                                    resolvedAt: 10, point: CGPoint(x: 120, y: 120), now: 10.2),
@@ -2738,6 +3555,150 @@ enum PointerInputFeatureTests {
             queryWithoutMain("empty-list")
             suite.expect(!verdictWithoutMain(CGPoint(x: -20_010, y: -20_010)),
                    "an empty list stands nothing down")
+
+            // A listed path is matched against the program running that file
+            // whatever bundle identifier it reports: Java's launcher carries an
+            // Info.plist of its own, and a JVM that AWT registers reports one
+            // that every Java program on that runtime shares (issue #1009). The
+            // app in front stands in for that program here, with its own file
+            // listed and its identifier on no list.
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.bundleIdentifier != nil,
+               let frontPath = MouseAppExceptionSupport.executablePathIdentity(front.executableURL?.path) {
+                arguments[MouseExceptionScope.navigation.defaultsKey] = [frontPath]
+                arguments[MouseExceptionScope.smoothScroll.defaultsKey] = [frontPath]
+                arguments[MouseExceptionScope.middleClick.defaultsKey] = ["/opt/game/runtime/bin/java"]
+                defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+                exceptions.reload()
+                let offScreen = CGPoint(x: -30_000, y: -30_000)
+                suite.expect(exceptions.excludesPointerTarget(.navigation, at: offScreen)
+                        && exceptions.excludesActionTarget(.navigation, at: offScreen),
+                       "an app listed by the path of its file is left alone although it reports a bundle identifier")
+                suite.expect(!exceptions.excludesActionTarget(.middleClick, at: offScreen),
+                       "a listed path leaves alone only the program running that file")
+                exceptions.setSourceTracking(true, for: .smoothScroll)
+                suite.expect(exceptions.runningScopes.contains(.smoothScroll),
+                       "an app listed by the path of its file is found among the running apps")
+                exceptions.setSourceTracking(false, for: .smoothScroll)
+            }
+        }
+
+        // The same rule through MouseAppExceptions itself, with the window
+        // list, the window server's hit test and the running apps stubbed
+        // (issue #3135).
+        do {
+            let defaults = UserDefaults.standard
+            let savedArguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+            defer { defaults.setVolatileDomain(savedArguments, forName: UserDefaults.argumentDomain) }
+            func setLists(_ list: [String]) {
+                var arguments = savedArguments
+                for scope in MouseExceptionScope.allCases { arguments[scope.defaultsKey] = list }
+                defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+            }
+            let point = CGPoint(x: 100, y: 100)
+            let screen = CGRect(x: 0, y: 0, width: 400, height: 400)
+            let ownProcessID = Int32(getpid())
+            // Process 13 stands for the window server, which is no app. This
+            // app has an identity, so only the own-window rule keeps it out.
+            var owners: [Int32: String] = [11: "com.apple.dock", 5: "com.example.modeler"]
+            owners[ownProcessID] = "com.example.vorssaint"
+            let identities = owners
+            let launchpad = MouseAppExceptionSupport.Window(frame: screen, layer: 27, processID: 11, number: 40)
+            let app = MouseAppExceptionSupport.Window(frame: screen, layer: 0, processID: 5, number: 41)
+            let dock = MouseAppExceptionSupport.Window(frame: screen, layer: 20, processID: 11, number: 44)
+            let menuBar = MouseAppExceptionSupport.Window(frame: screen, layer: 24, processID: 13, number: 45)
+            let ownPanel = MouseAppExceptionSupport.Window(frame: screen, layer: 25,
+                                                           processID: ownProcessID, number: 46)
+
+            /// A fresh instance per case, so no answer is served from the last one.
+            func excluded(_ list: [String], _ windows: [MouseAppExceptionSupport.Window],
+                          hit: CGWindowID, action: Bool = false) -> (verdict: Bool, lookups: Int) {
+                setLists(list)
+                var lookups = 0
+                let exceptions = MouseAppExceptions(
+                    uptime: PointerInputTestClock().read,
+                    onScreenWindows: { lookups += 1; return windows },
+                    receivingWindow: { _ in lookups += 1; return hit },
+                    identitiesForProcess: { identities[$0].map { [$0] } ?? [] })
+                let verdict = action
+                    ? exceptions.excludesActionTarget(.buttonShortcuts, at: point)
+                    : exceptions.excludesPointerTarget(.smoothScroll, at: point)
+                return (verdict, lookups)
+            }
+            suite.expect(excluded(["com.apple.dock"], [launchpad, app], hit: 40).verdict
+                    && excluded(["com.apple.launchpad.launcher"], [launchpad, app], hit: 40).verdict,
+                   "a listed Launchpad or Dock leaves the wheel alone over Launchpad with an app window behind it")
+            suite.expect(!excluded(["com.example.modeler"], [launchpad, app], hit: 40).verdict,
+                   "the app window hidden behind Launchpad gets no wheel, so its entry does not apply there")
+            suite.expect(!excluded(["com.example.other"], [launchpad, app], hit: 40).verdict,
+                   "a surface nobody listed leaves the feature running")
+            suite.expect(excluded(["com.apple.dock"], [launchpad, app], hit: 40, action: true).verdict,
+                   "the button shortcuts ask about the same surface")
+            suite.expect(!excluded(["com.apple.dock"], [dock, app], hit: 41).verdict
+                    && excluded(["com.example.modeler"], [dock, app], hit: 41).verdict,
+                   "where the Dock's screen-wide window lets the event through, the app window answers as before")
+            suite.expect(excluded(["com.example.modeler"], [menuBar, app], hit: 45).verdict
+                    && excluded(["com.example.modeler"], [ownPanel, app], hit: 46).verdict,
+                   "a surface no app owns, or one of this app's windows, leaves the usual answer in place")
+            let empty = excluded([], [launchpad, app], hit: 40)
+            suite.expect(!empty.verdict && empty.lookups == 0,
+                   "an empty list stands nothing down and never asks the window server")
+
+            // The Dock's window spans the screen but takes events over the Dock
+            // only, so the hit test at its center finds the app window instead.
+            setLists(["com.apple.dock"])
+            let mainExceptions = MouseAppExceptions(
+                uptime: PointerInputTestClock().read,
+                onScreenWindows: { [dock, app] },
+                receivingWindow: { $0 == point ? 44 : 41 },
+                identitiesForProcess: { identities[$0].map { [$0] } ?? [] })
+            let overDockOnMain = mainExceptions.excludesPointerTarget(.smoothScroll, at: point)
+            suite.expect(overDockOnMain
+                    && !mainExceptions.excludesPointerTarget(.smoothScroll, at: CGPoint(x: 101, y: 100)),
+                   "the Dock's answer only holds at its spot, since the Dock takes less than its rectangle")
+
+            /// Runs the queries on a thread of their own, as the pointer tap
+            /// does, with the main thread held so no refresh lands meanwhile.
+            func onPointerThread(_ queries: @escaping () -> [Bool]) -> [Bool] {
+                var verdicts: [Bool] = []
+                let answered = DispatchGroup()
+                answered.enter()
+                Thread {
+                    verdicts = queries()
+                    answered.leave()
+                }.start()
+                guard answered.wait(timeout: .now() + 2) == .success else { return [] }
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+                return verdicts
+            }
+            // The pointer thread never waits for the main one. With the covered
+            // app listed, only the surface's own answer leaves the feature on:
+            // the covered app or an unknown answer would both stand it down.
+            setLists(["com.example.modeler"])
+            let launchpadClock = PointerInputTestClock()
+            let overLaunchpad = MouseAppExceptions(
+                uptime: launchpadClock.read,
+                onScreenWindows: { [launchpad, app] },
+                receivingWindow: { _ in 40 },
+                identitiesForProcess: { identities[$0].map { [$0] } ?? [] })
+            let launchpadOnMain = overLaunchpad.excludesPointerTarget(.scrollDirection, at: point)
+            launchpadClock.advance(by: MouseAppExceptionSupport.resolveLifetime)
+            suite.expect(!launchpadOnMain && onPointerThread {
+                    [point, CGPoint(x: 150, y: 120)].map { overLaunchpad.excludesPointerTarget(.scrollDirection, at: $0) }
+                } == [false, false],
+                   "the pointer thread keeps serving Launchpad's aged answer anywhere inside it, at rest or moving")
+            // Unlisted, only an unknown answer stands the feature down there.
+            setLists(["com.example.other"])
+            let overDock = MouseAppExceptions(
+                uptime: PointerInputTestClock().read,
+                onScreenWindows: { [dock, app] },
+                receivingWindow: { $0 == point ? 44 : 41 },
+                identitiesForProcess: { identities[$0].map { [$0] } ?? [] })
+            let dockOnMain = overDock.excludesPointerTarget(.scrollDirection, at: point)
+            suite.expect(!dockOnMain && onPointerThread {
+                    [overDock.excludesPointerTarget(.scrollDirection, at: CGPoint(x: 150, y: 120))]
+                } == [true],
+                   "off the Dock the pointer thread keeps hands off until main answers, never handing the app the Dock's answer")
         }
 
         for language in AppLanguage.allCases {
@@ -2797,6 +3758,49 @@ enum PointerInputFeatureTests {
                 && PreciseVolumeMediaKey.volumeDown.rollerDirection == .down
                 && PreciseVolumeMediaKey.mute.rollerDirection == nil,
                "precise volume only remaps volume up and down media keys")
+        var optionPress = PreciseVolumeKeyOwnership()
+        suite.expect(optionPress.leavesToSystem(keyCode: 0, isDown: true, isRepeat: false,
+                                                option: true, commandOrControl: false)
+                && optionPress.leavesToSystem(keyCode: 0, isDown: true, isRepeat: true,
+                                              option: false, commandOrControl: false)
+                && optionPress.leavesToSystem(keyCode: 0, isDown: false, isRepeat: false,
+                                              option: false, commandOrControl: false),
+               "precise volume leaves an Option press to the system until its release")
+        var commandPress = PreciseVolumeKeyOwnership()
+        suite.expect(commandPress.leavesToSystem(keyCode: 1, isDown: true, isRepeat: false,
+                                                 option: false, commandOrControl: true),
+               "precise volume leaves a Command or Control press to the system")
+        var plainPress = PreciseVolumeKeyOwnership()
+        suite.expect(!plainPress.leavesToSystem(keyCode: 0, isDown: true, isRepeat: false,
+                                                option: false, commandOrControl: false)
+                && !plainPress.leavesToSystem(keyCode: 0, isDown: true, isRepeat: true,
+                                              option: true, commandOrControl: false)
+                && !plainPress.leavesToSystem(keyCode: 0, isDown: false, isRepeat: false,
+                                              option: true, commandOrControl: false),
+               "precise volume keeps remapping a plain press when Option joins mid-press")
+        var unseenPress = PreciseVolumeKeyOwnership()
+        suite.expect(unseenPress.leavesToSystem(keyCode: 0, isDown: true, isRepeat: true,
+                                                option: true, commandOrControl: false)
+                && unseenPress.leavesToSystem(keyCode: 0, isDown: false, isRepeat: false,
+                                              option: true, commandOrControl: false),
+               "precise volume leaves a press whose key-down it never saw to the system")
+        var unseenPlainPress = PreciseVolumeKeyOwnership()
+        suite.expect(unseenPlainPress.leavesToSystem(keyCode: 1, isDown: true, isRepeat: true,
+                                                     option: false, commandOrControl: false)
+                && unseenPlainPress.leavesToSystem(keyCode: 1, isDown: false, isRepeat: false,
+                                                   option: false, commandOrControl: false),
+               "precise volume leaves unseen plain repeats and releases to the system")
+        var lostRelease = PreciseVolumeKeyOwnership()
+        _ = lostRelease.leavesToSystem(keyCode: 0, isDown: true, isRepeat: false,
+                                       option: true, commandOrControl: false)
+        suite.expect(!lostRelease.leavesToSystem(keyCode: 0, isDown: true, isRepeat: false,
+                                                 option: false, commandOrControl: false),
+               "precise volume remaps a fresh plain press even when the last release was lost")
+        let fineStep = PreciseVolumeKeyEvents.fineStep(0)
+        suite.expect(fineStep.count == 2 && fineStep.allSatisfy(PreciseVolumeKeyEvents.isPosted),
+               "precise volume marks its own fine-step events so its tap never counts them as a press")
+        suite.expect(CGEvent(source: nil).map { !PreciseVolumeKeyEvents.isPosted($0) } == true,
+               "a physical volume event is not taken for one precise volume posted")
 
         // MARK: Brightness key base (issue #370)
 
@@ -2863,9 +3867,25 @@ enum PointerInputFeatureTests {
                 .joined(separator: "\n")
             suite.expect(code.contains("SessionActivity.shared.onChange"),
                    "\(tapOwner) rebuilds its tap when the session comes back")
-            let rearm = code.components(separatedBy: "tapDisabledByTimeout")
-                .dropFirst().first?.components(separatedBy: "return").first ?? ""
-            suite.expect(rearm.contains("SessionActivity.shared.isActive"),
+            let timeoutClause = code
+                .components(separatedBy: code.contains("= EventTap(") ? "rearm:" : "tapDisabledByTimeout")
+                .dropFirst().first ?? ""
+            var rearm = ""
+            var depth = 0
+            for character in timeoutClause {
+                if character == "{" { depth += 1 }
+                if depth > 0 { rearm.append(character) }
+                if character == "}" {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+            }
+            let usesSwitcherPolicy = tapOwner.hasSuffix("/AppSwitcher.swift") && rearm.contains("if self.tapIsWanted,")
+            let sessionCheck = usesSwitcherPolicy
+                ? code.components(separatedBy: "private var tapIsWanted: Bool {").dropFirst().first?
+                    .components(separatedBy: "\n    }").first ?? ""
+                : rearm
+            suite.expect(sessionCheck.contains("SessionActivity.shared.isActive"),
                    "\(tapOwner) does not re-arm a disabled tap into a switched-away session")
             if tapOwner.contains("MouseNavigation")
                 || tapOwner.contains("MouseButtonShortcut")
@@ -2876,13 +3896,41 @@ enum PointerInputFeatureTests {
                 suite.expect(rearm.contains("AXIsProcessTrusted()"),
                        "\(tapOwner) does not keep a modifying tap alive after Accessibility is lost")
             }
+            // A tap served by its own thread is switched off by the main
+            // thread that stops it, and the callback hears that like a
+            // disable by the system. Syncing whenever there was no tap to
+            // re-arm started these again under Cleaning Mode and under a
+            // permission reset, so the sync has to be asked for by a tap
+            // still held, never by a bare else.
+            if tapOwner.contains("FinderCutPaste")
+                || tapOwner.contains("FinderRename")
+                || tapOwner.contains("KeyboardDebounce")
+                || tapOwner.contains("AppSwitcher")
+                || tapOwner.contains("TextSnippet") {
+                suite.expect(rearm.contains("syncWithPreferences()") && !rearm.contains("} else {"),
+                       "\(tapOwner) leaves alone a tap its own stop switched off")
+            }
             // Switching a tap off leaves the process owning it, which is what
             // the window server waits on; teardown must invalidate the port,
-            // either here or through the pointer thread that owns the source.
+            // either here, through the pointer or relay thread that owns the
+            // source, or in the shared tap that holds it.
             suite.expect(code.contains("CFMachPortInvalidate")
-                    || code.contains("PointerTapRunLoop.remove("),
+                    || code.contains("PointerTapRunLoop.remove(")
+                    || code.contains("MainHandledTap.retire(")
+                    || code.contains("= EventTap("),
                    "\(tapOwner) hands its tap back rather than only disabling it")
         }
+
+        // A migrated owner leaves every disabling notice to the shared tap:
+        // the policy answers whether the feature still wants it, and a tap its
+        // owner stopped is never re-armed.
+        let eventTapSource = (try? String(
+            contentsOfFile: "Sources/Vorssaint/Services/EventTap.swift",
+            encoding: .utf8)) ?? ""
+        suite.expect(eventTapSource.contains("tapDisabledByTimeout")
+                && eventTapSource.contains("tapDisabledByUserInput")
+                && eventTapSource.contains("MainHandledTap.retire("),
+               "the shared tap re-arms on the same notices and hands its port back")
 
         // The taps that filter ordinary clicks and wheel events are served by
         // a thread of their own. On the main run loop each of those events
@@ -2907,6 +3955,54 @@ enum PointerInputFeatureTests {
                    "\(pointerTapOwner) keeps its tap off the main run loop")
         }
 
+        // The taps that filter keys and clicks with a handler on the main
+        // thread are served by a relay thread, which waits for that handler
+        // only so long. On the main run loop each of them held every key and
+        // click in every app for as long as the main thread was busy.
+        let relayTapSource = (try? String(
+            contentsOfFile: "Sources/Vorssaint/Services/MainHandledTap.swift",
+            encoding: .utf8)) ?? ""
+        suite.expect(relayTapSource.contains("CFMachPortInvalidate")
+                && relayTapSource.contains("CFRunLoopRemoveSource("),
+               "the relay thread hands back the port of every tap it gives up")
+        suite.expect(relayTapSource.contains("qualityOfService = .userInteractive"),
+               "the relay thread is scheduled as input work")
+        for relayedTapOwner in ["Sources/Vorssaint/Services/EventTap.swift",
+                                "Sources/Vorssaint/Services/ShortcutRecordingTap.swift",
+                                "Sources/Vorssaint/Services/SmoothScrollService.swift",
+                                "Sources/Vorssaint/Services/WindowMaximizer.swift",
+                                "Sources/Vorssaint/Services/Audio/PreciseVolumeRollerService.swift",
+                                "Sources/Vorssaint/Services/CleaningMode/CleaningModeManager.swift",
+                                "Sources/Vorssaint/Services/Display/BrightnessService.swift",
+                                "Sources/Vorssaint/Services/DockClick/DockClickService.swift",
+                                "Sources/Vorssaint/Services/DockPreview/DockPreviewService.swift",
+                                "Sources/Vorssaint/Services/MouseButtons/MouseButtonShortcutService.swift",
+                                "Sources/Vorssaint/Services/RadialMenu/RadialMenuService.swift",
+                                "Sources/Vorssaint/Services/WindowLayout/WindowLayoutService.swift"] {
+            let source = (try? String(contentsOfFile: relayedTapOwner, encoding: .utf8)) ?? ""
+            let code = source.components(separatedBy: "\n")
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+            suite.expect(code.contains("MainHandledTap.create(")
+                    && code.contains("MainHandledTap.serve(")
+                    && code.contains("MainHandledTap.retire("),
+                   "\(relayedTapOwner) serves its filtering tap on the relay thread")
+        }
+        // A tap thread that asks the main thread for its answer waits for it
+        // through the same gate, never for as long as the main thread takes.
+        for hoppingTapOwner in ["Sources/Vorssaint/Services/Switcher/AppSwitcher.swift",
+                                "Sources/Vorssaint/Services/Finder/FinderCutPaste.swift",
+                                "Sources/Vorssaint/Services/Snippets/TextSnippetService.swift",
+                                "Sources/Vorssaint/Services/SuperKey/SuperKeyService.swift"] {
+            let source = (try? String(contentsOfFile: hoppingTapOwner, encoding: .utf8)) ?? ""
+            let code = source.components(separatedBy: "\n")
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+            suite.expect(code.contains("MainThreadGate.mainQueue.run")
+                    && !code.contains("DispatchQueue.main.sync"),
+                   "\(hoppingTapOwner) waits for the main thread only through the gate")
+        }
+
         let mouseTapAppDelegateSource = (try? String(
             contentsOfFile: "Sources/Vorssaint/App/AppDelegate.swift",
             encoding: .utf8)) ?? ""
@@ -2917,6 +4013,8 @@ enum PointerInputFeatureTests {
             .dropFirst().first?.components(separatedBy: "Permissions.shared.$screenRecording").first ?? ""
         suite.expect(accessibilitySink.contains(".quitWindowProtection"),
                "granting Accessibility starts quit protection without a relaunch")
+        suite.expect(accessibilitySink.contains(".scrollSpeed"),
+               "an Accessibility change re-syncs speed when it is the only installed wheel feature")
         let smoothSchedulerSource = (try? String(
             contentsOfFile: "Sources/Vorssaint/Services/SmoothScrollService.swift",
             encoding: .utf8)) ?? ""
@@ -2931,6 +4029,12 @@ enum PointerInputFeatureTests {
         let scrollInverterSource = (try? String(
             contentsOfFile: "Sources/Vorssaint/Services/ScrollInverter.swift",
             encoding: .utf8)) ?? ""
+        suite.expect(smoothSchedulerCode.contains("ScrollInverter.shared.consumeZoom(event, direction: direction)")
+                && smoothSchedulerCode.contains("stopGlide()"),
+               "Smooth Scrolling consumes configured zoom before creating a glide")
+        suite.expect(scrollInverterSource.contains("pinchZoomLock")
+                && scrollInverterSource.contains("zoomState.update(direction.zoom)"),
+               "pinch zoom ends under the same lock that guards the tap callback")
         for (name, source) in [("scroll inverter", scrollInverterSource),
                                ("smooth scroll", smoothSchedulerCode)] {
             suite.expect(source.contains("guard !tapCreationRetryUsed")
@@ -2971,7 +4075,7 @@ enum PointerInputFeatureTests {
                 && cleaningModeSource.contains("deactivate(restoreSuspendedFeatures: false)")
                 && cleaningModeSource.contains("SessionActivity.shared.isActive")
                 && cleaningModeSource.contains("AXIsProcessTrusted()")
-                && cleaningModeSource.contains("CFMachPortInvalidate"),
+                && cleaningModeSource.contains("MainHandledTap.retire("),
                "Cleaning Mode ends and releases its filter tap when the login session leaves the screen")
 
         // MARK: Command-Q / Command-W protection
@@ -3011,6 +4115,42 @@ enum PointerInputFeatureTests {
         suite.expect(QuitProtectionSupport.usesNativeQuitRequest(for: .quit)
                 && !QuitProtectionSupport.usesNativeQuitRequest(for: .close),
                "quit confirmation asks the target app to terminate while close stays a window shortcut")
+        suite.expect(!QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .quit, bundleIdentifier: "com.valvesoftware.steam"),
+               "a compatibility target sends synthetic keystrokes instead of native terminate")
+        suite.expect(QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .quit, bundleIdentifier: "com.valvesoftware.steam.helper"),
+               "an unverified helper keeps using native terminate")
+        suite.expect(QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .quit, bundleIdentifier: "com.example.steam"),
+               "a same-named unrelated app keeps using native terminate")
+        suite.expect(QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .quit, bundleIdentifier: "com.example.editor"),
+               "an ordinary app continues using native terminate requests")
+        suite.expect(!QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .quit, bundleIdentifier: "com.apple.ScreenSharing")
+                && !QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .quit, bundleIdentifier: "com.vmware.fusion"),
+               "a remote screen or virtual machine gets the confirmed shortcut to pass on instead of quitting itself")
+        suite.expect(QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .quit, bundleIdentifier: "com.apple.ScreenSharing",
+                    confirmedWithExtraModifier: true),
+               "a remote screen confirmed with the extra modifier still held quits itself instead of forwarding that modifier")
+        let quitProtectionServiceSource = (try? String(
+            contentsOfFile: "Sources/Vorssaint/Services/QuitProtection/QuitProtectionService.swift",
+            encoding: .utf8)) ?? ""
+        suite.expect(quitProtectionServiceSource.contains("confirmedWithExtraModifier: modifier != nil"),
+               "the confirmation tells the forwarding rule whether the extra modifier is still held")
+        suite.expect(!QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .quit, bundleIdentifier: "com.valvesoftware.steam",
+                    confirmedWithExtraModifier: true)
+                && QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .quit, bundleIdentifier: "com.example.editor",
+                    confirmedWithExtraModifier: true),
+               "an extra modifier leaves Steam and ordinary apps on their usual path")
+        suite.expect(!QuitProtectionSupport.usesNativeQuitRequest(
+                    for: .close, bundleIdentifier: "com.apple.ScreenSharing"),
+               "close stays a window shortcut in a remote screen")
 
         suite.expect(QuitProtectionSupport.scopeAllows(.all, bundleIdentifier: nil, exceptions: []),
                "all-app scope protects even an app without a bundle identifier")
@@ -3030,6 +4170,38 @@ enum PointerInputFeatureTests {
                                                  bundleIdentifier: "com.example.other",
                                                  exceptions: ["com.example.editor"]),
                "all-except scope protects an unselected bundle")
+
+        let commandTab = GlobalShortcut(keyCode: 48, modifiers: [.command])
+        let commandShiftTab = GlobalShortcut(keyCode: 48, modifiers: [.command, .shift])
+        let factorySwitcher = [
+            LiveSystemShortcut(id: 1, shortcut: commandTab, enabled: true),
+            LiveSystemShortcut(id: 2, shortcut: commandShiftTab, enabled: true),
+        ]
+        suite.expect(QuitProtectionSupport.opensNativeSwitcher(keyCode: 48, flags: .maskCommand,
+                                                               entries: factorySwitcher)
+                && QuitProtectionSupport.opensNativeSwitcher(keyCode: 48, flags: [.maskCommand, .maskShift],
+                                                             entries: factorySwitcher),
+               "⌘Tab and ⌘⇧Tab open macOS's own switcher")
+        suite.expect(!QuitProtectionSupport.opensNativeSwitcher(keyCode: 48, flags: .maskCommand, entries: [
+                    LiveSystemShortcut(id: 1, shortcut: commandTab, enabled: false),
+                ]),
+               "⌘Tab with the system row off, as the App Switcher's take-over leaves it, opens Vorssaint's switcher only")
+        suite.expect(QuitProtectionSupport.opensNativeSwitcher(keyCode: 50, flags: .maskCommand, entries: [
+                    LiveSystemShortcut(id: 1, shortcut: GlobalShortcut(keyCode: 50, modifiers: [.command]),
+                                       enabled: true),
+                ]) && !QuitProtectionSupport.opensNativeSwitcher(keyCode: 48, flags: .maskCommand, entries: [
+                    LiveSystemShortcut(id: 1, shortcut: GlobalShortcut(keyCode: 50, modifiers: [.command]),
+                                       enabled: true),
+                ]),
+               "a remapped system switcher key is followed, and ⌘Tab then is not it")
+        suite.expect(!QuitProtectionSupport.opensNativeSwitcher(keyCode: 48, flags: .maskCommand, entries: [
+                    LiveSystemShortcut(id: 27, shortcut: commandTab, enabled: true),
+                ]),
+               "only the app switcher rows count, not another system shortcut on the same keys")
+        suite.expect(QuitProtectionSupport.opensNativeSwitcher(keyCode: 48, flags: .maskCommand, entries: nil)
+                && !QuitProtectionSupport.opensNativeSwitcher(keyCode: 48, flags: [.maskCommand, .maskAlternate],
+                                                              entries: nil),
+               "without the system table only the factory ⌘Tab is assumed")
 
         suite.expect(QuitProtectionSupport.matchesKey(keyCharacter: "\u{439}", keyCode: 12,
                                                 commandLabel: "Q", shortcut: .quit),
@@ -3142,12 +4314,14 @@ enum PointerInputFeatureTests {
 
         for language in AppLanguage.allCases {
             let quitProtection = FeatureStrings.quitProtection(language)
-            expectFormat(quitProtection.holdHUDFormat, ["@"],
-                         "\(language.rawValue) quit protection hold HUD format")
-            expectFormat(quitProtection.doubleHUDFormat, ["@"],
-                         "\(language.rawValue) quit protection double HUD format")
-            expectFormat(quitProtection.extraHUDFormat, ["@"],
-                         "\(language.rawValue) quit protection modifier HUD format")
+            for shortcut in QuitProtectionShortcut.allCases {
+                expectFormat(quitProtection.holdHUDFormat(for: shortcut), ["@"],
+                             "\(language.rawValue) \(shortcut.rawValue) protection hold HUD format")
+                expectFormat(quitProtection.doubleHUDFormat(for: shortcut), ["@"],
+                             "\(language.rawValue) \(shortcut.rawValue) protection double HUD format")
+                expectFormat(quitProtection.extraHUDFormat(for: shortcut), ["@"],
+                             "\(language.rawValue) \(shortcut.rawValue) protection modifier HUD format")
+            }
         }
 
         GlobalShortcut.refreshLayoutLabels()
@@ -3164,5 +4338,186 @@ private final class PointerInputTestClock {
 
     func advance(by interval: TimeInterval) {
         lock.withLock { value += interval }
+    }
+}
+
+/// Runs the production lifecycle and notification callbacks with IOKit,
+/// MultitouchSupport and the event tap replaced by doubles.
+enum MiddleClickTrackpadContract {
+    final class MultitouchDeviceHub {
+        static let shared = MultitouchDeviceHub()
+        var activeDeviceCount: Int { Multitouch.devices.map(CFArrayGetCount) ?? 0 }
+        func restart() {}
+        func subscribe(id: String, consumer: (UnsafeMutableRawPointer?, Int, Double) -> Void) {}
+        func unsubscribe(id: String) {}
+    }
+    static let middleClickContactCallback = "contact"
+    enum Multitouch {
+        static var devices: CFArray?
+        static func deviceList() -> CFArray? { devices }
+        static func register(_ device: UnsafeMutableRawPointer, _ callback: String?) {}
+        static func start(_ device: UnsafeMutableRawPointer) {}
+        static func stop(_ device: UnsafeMutableRawPointer) {}
+    }
+    enum PointerTapRunLoop {
+        static func remove(_ source: CFRunLoopSource, invalidating port: Int?) {}
+    }
+    enum EventTap {
+        static func tapEnable(tap: Int, enable: Bool) {}
+    }
+    enum Workspace {
+        static let shared = WorkspaceState()
+        struct WorkspaceState { let notificationCenter = NotificationCenter() }
+    }
+    enum IO {
+        struct Registration {
+            let notification: String
+            let callback: (UnsafeMutableRawPointer?, io_iterator_t) -> Void
+            let context: UnsafeMutableRawPointer?
+            let iterator: io_iterator_t
+        }
+        static var registrations: [Registration] = []
+        static var armed: Set<io_iterator_t> = []
+        static var released: [io_object_t] = []
+        static var destroyedPorts = 0
+        static var calls = 0
+        static var failAt: Int?
+        static func reset() {
+            registrations = []; armed = []; released = []
+            destroyedPorts = 0; calls = 0; failAt = nil
+        }
+        static func IONotificationPortCreate(_ port: mach_port_t) -> Int? { 1 }
+        static func IONotificationPortSetDispatchQueue(_ port: Int, _ queue: DispatchQueue) {}
+        static func IOServiceMatching(_ name: String) -> String { name }
+        static func IOServiceAddMatchingNotification(
+            _ port: Int, _ notification: String, _ matching: String,
+            _ callback: @escaping (UnsafeMutableRawPointer?, io_iterator_t) -> Void,
+            _ context: UnsafeMutableRawPointer?, _ iterator: inout io_iterator_t
+        ) -> kern_return_t {
+            calls += 1
+            if calls == failAt { return kIOReturnError }
+            iterator = io_iterator_t(calls)
+            registrations.append(Registration(notification: notification, callback: callback,
+                                               context: context, iterator: iterator))
+            return KERN_SUCCESS
+        }
+        static func IOIteratorNext(_ iterator: io_iterator_t) -> io_object_t {
+            armed.insert(iterator)
+            return 0
+        }
+        static func IOObjectRelease(_ object: io_object_t) { released.append(object) }
+        static func IONotificationPortDestroy(_ port: Int) {
+            destroyedPorts += 1
+            registrations = []
+        }
+        static func emit(_ notification: String) {
+            for registration in registrations where registration.notification == notification
+                && armed.remove(registration.iterator) != nil {
+                registration.callback(registration.context, registration.iterator)
+            }
+        }
+    }
+    class Fixture {
+        typealias CFMachPort = Int
+        typealias CGEvent = EventTap
+        typealias NSWorkspace = Workspace
+        typealias MiddleClickService = Service
+        func contactFrame(fingerCount: Int, touches: UnsafeMutableRawPointer?) {}
+        var deviceList: CFArray? { Multitouch.devices }
+        var touchDeviceMissing = false
+        var isRunning = false
+        var tap: Int? = 1
+        var runLoopSource: CFRunLoopSource?
+        var observers: [Any] = []
+        var hotplugPort: Int?
+        var hotplugIterators: [io_iterator_t] = []
+        let tapStateLock = NSLock()
+        let stateLock = NSLock()
+        var lastTransformEnd: TimeInterval?
+        var suppressedButtonSequence = false
+        var fingerCount = 0
+        var lastFrameUptime: TimeInterval = 0
+        var fingerCountSince: TimeInterval = 0
+        func releaseHeldMiddleButton() {}
+        func resetTapCandidateLocked() {}
+    }
+
+    static func run(_ suite: TestSuite) {
+        IO.reset()
+        let service = Service()
+        Multitouch.devices = nil
+        service.startMultitouch()
+        service.installHotplugObserver()
+        service.installHotplugObserver()
+        suite.expect(service.touchDeviceMissing,
+                     "a started middle click without a touch device tells Settings the trackpad cannot be read")
+        suite.expect(Set(IO.registrations.map(\.notification))
+                        == [kIOFirstMatchNotification, kIOTerminatedNotification] && IO.calls == 2,
+                     "one observer is armed for arrivals and one for removals, without duplicate registration")
+        Multitouch.devices = [NSObject()] as CFArray
+        IO.emit(kIOFirstMatchNotification)
+        suite.expect(!service.touchDeviceMissing, "a touch device clears the missing trackpad warning")
+        IO.emit(kIOTerminatedNotification)
+        suite.expect(!service.touchDeviceMissing && service.deviceList != nil,
+                     "removing one device keeps the warning off when another trackpad remains")
+        Multitouch.devices = nil
+        IO.emit(kIOTerminatedNotification)
+        suite.expect(service.touchDeviceMissing && service.deviceList == nil,
+                     "removing the last trackpad runs the production callback and brings the warning back")
+        Multitouch.devices = [NSObject()] as CFArray
+        IO.emit(kIOFirstMatchNotification)
+        suite.expect(!service.touchDeviceMissing, "reconnecting a trackpad clears the warning again")
+        Multitouch.devices = nil
+        IO.emit(kIOFirstMatchNotification)
+        suite.expect(service.touchDeviceMissing,
+                     "an arrival delivered after a removal reads the current device list, not the old event")
+        let delayed = IO.registrations.first!
+        service.stop()
+        delayed.callback(delayed.context, delayed.iterator)
+        suite.expect(!service.touchDeviceMissing && service.deviceList == nil,
+                     "pausing middle click clears the warning and ignores queued device callbacks")
+        suite.expect(IO.released == [1, 2] && IO.destroyedPorts == 1
+                        && service.hotplugPort == nil && service.hotplugIterators.isEmpty,
+                     "stopping releases both notification iterators and their port")
+        for failure in [1, 2] {
+            IO.reset()
+            IO.failAt = failure
+            let unavailable = Service()
+            unavailable.installHotplugObserver()
+            suite.expect(unavailable.hotplugPort == nil && unavailable.hotplugIterators.isEmpty
+                            && IO.destroyedPorts == 1 && IO.released == (failure == 2 ? [1] : []),
+                         "a failed notification registration releases every resource already acquired")
+            unavailable.stop()
+        }
+        IO.reset()
+
+        let panel = Panel()
+        panel.middleClick.touchDeviceMissing = true
+        panel.middleClick.systemDragGestureConflict = true
+        suite.expect(panel.middleClickCaption == Strings.enUS.middleClickNoTrackpad,
+                     "the quick controls row says the trackpad cannot be read, ahead of the drag conflict")
+        panel.middleClick.touchDeviceMissing = false
+        suite.expect(panel.middleClickCaption == Strings.enUS.middleClickDragConflict,
+                     "the quick controls row falls back to the drag conflict once a trackpad is read")
+        panel.permissions.accessibility = false
+        panel.middleClick.touchDeviceMissing = true
+        suite.expect(panel.middleClickCaption.hasPrefix(Strings.enUS.permissionRequired),
+                     "a missing Accessibility grant still comes first")
+        panel.middleClickEnabled = false
+        suite.expect(panel.middleClickCaption == Strings.enUS.middleClickEnableCaption,
+                     "a disabled middle click does not show a missing-trackpad warning")
+    }
+
+    class PanelFixture {
+        struct Localizer { let s = Strings.enUS }
+        struct PermissionState { var accessibility = true }
+        final class MiddleClickState {
+            var touchDeviceMissing = false
+            var systemDragGestureConflict = false
+        }
+        let l10n = Localizer()
+        var permissions = PermissionState()
+        let middleClick = MiddleClickState()
+        var middleClickEnabled = true
     }
 }

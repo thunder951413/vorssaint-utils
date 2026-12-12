@@ -53,7 +53,7 @@ struct DisplayColorFeatureStrings {
 extension FeatureStrings {
     static func displayColor(_ language: AppLanguage) -> DisplayColorFeatureStrings {
         switch language {
-        case .enUS: return .enUS
+        case .enUS, .sk, .uk: return .enUS
         case .ptBR: return .ptBR
         case .tr: return .tr
         case .ru: return .ru

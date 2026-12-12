@@ -112,7 +112,7 @@ struct MenuBarHiderFeatureStrings {
 extension FeatureStrings {
     static func menuBarHider(_ language: AppLanguage) -> MenuBarHiderFeatureStrings {
         switch language {
-        case .enUS: return .enUS
+        case .enUS, .sk, .uk: return .enUS
         case .zhHans: return .zhHans
         case .zhTW: return .zhTW
         case .zhHK: return .zhHK

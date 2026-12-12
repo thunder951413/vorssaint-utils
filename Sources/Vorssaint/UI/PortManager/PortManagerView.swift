@@ -38,8 +38,16 @@ struct PortManagerView: View {
             .padding(9).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
             .padding(.horizontal, 14).padding(.bottom, 8)
             Divider()
+            if service.refreshFailed {
+                Label(strings.loadFailed, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(14)
+            }
             if service.filteredEntries.isEmpty {
-                if service.hasLoadedOnce {
+                if service.refreshFailed {
+                    Spacer()
+                } else if service.hasLoadedOnce {
                     emptyState
                 } else {
                     loadingState
@@ -94,18 +102,21 @@ struct PortManagerView: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
-                    Text("\(entry.port)")
+                    Text(String(entry.port))
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     Text(entry.protocolName)
                         .font(.system(size: 9, weight: .bold, design: .rounded))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4).padding(.vertical, 1.5)
                         .background(Color.primary.opacity(0.08), in: Capsule())
+                    if PortManagerSupport.listensOnAllInterfaces(entry.address) {
+                        PortManagerAllInterfacesBadge(strings: strings, fontSize: 9)
+                    }
                 }
                 Text(entry.processName)
                     .font(.system(size: 11))
                     .lineLimit(1)
-                Text("PID \(entry.pid)  •  \(entry.address)")
+                Text("PID \(String(entry.pid))  •  \(entry.address)")
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -127,5 +138,66 @@ struct PortManagerView: View {
             }
         }
         .padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .contextMenu {
+            PortManagerRowActions(entry: entry, language: l10n.language)
+        }
+    }
+}
+
+struct PortManagerRowActions: View {
+    let entry: PortManagerEntry
+    let language: AppLanguage
+
+    var body: some View {
+        let strings = FeatureStrings.portManager(language)
+        Button(strings.copyPort) { copy(String(entry.port)) }
+        Button(FeatureStrings.killProcess(language).copyPID) { copy(String(entry.pid)) }
+        Button(strings.copyAddress) { copy(entry.address) }
+        if let url = PortManagerSupport.browserURL(for: entry) {
+            Divider()
+            Button(FeatureStrings.commandBar(language).openInBrowser) {
+                if !NSWorkspace.shared.open(url) { NSSound.beep() }
+            }
+        }
+    }
+
+    private func copy(_ value: String) {
+        GeneralPasteboardAccess.shared.async({
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.declareVorssaintSource()
+            return NSPasteboard.general.setString(value, forType: .string)
+        }, then: { copied in
+            if !copied { NSSound.beep() }
+        })
+    }
+}
+
+/// Marks a listener bound to every interface, so the rows other machines on the
+/// network may reach stand out from the local-only ones. Local rows stay unmarked.
+/// The menu panel is too narrow for the label in most languages, so it shows the
+/// globe alone and leaves the label to the tooltip and VoiceOver.
+struct PortManagerAllInterfacesBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let strings: PortManagerFeatureStrings
+    let fontSize: CGFloat
+    var showsLabel = true
+
+    var body: some View {
+        let tint = PanelMetricColor.orange(for: colorScheme)
+        HStack(spacing: 2.5) {
+            Image(systemName: "globe")
+            if showsLabel {
+                Text(strings.allInterfaces).lineLimit(1)
+            }
+        }
+        .font(.system(size: fontSize, weight: .bold, design: .rounded))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 4).padding(.vertical, 1.5)
+        .background(tint.opacity(0.14), in: Capsule())
+        .help(strings.allInterfacesHelp)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(strings.allInterfaces)
+        .accessibilityHint(strings.allInterfacesHelp)
     }
 }

@@ -2,30 +2,7 @@
 // Copyright (C) 2026 Vorssaint
 
 import AppKit
-
-/// How a sampled color lands on the clipboard.
-enum ColorCopyFormat: String, CaseIterable, Identifiable {
-    case hex
-    case rgb
-    case hsl
-    case swiftui
-
-    var id: String { rawValue }
-
-    /// Short technical label; intentionally not localized.
-    var label: String {
-        switch self {
-        case .hex: return "HEX"
-        case .rgb: return "RGB"
-        case .hsl: return "HSL"
-        case .swiftui: return "SwiftUI"
-        }
-    }
-
-    static func sanitized(_ raw: String) -> ColorCopyFormat {
-        ColorCopyFormat(rawValue: raw) ?? .hex
-    }
-}
+import UniformTypeIdentifiers
 
 enum QuickToolsSupport {
     static func sampledColor(in image: CGImage, x: Int, y: Int) -> NSColor? {
@@ -42,65 +19,6 @@ enum QuickToolsSupport {
         return NSColor(colorSpace: bitmap.colorSpace,
                        components: components,
                        count: components.count)
-    }
-
-    /// Formats sRGB components (0...1) in the chosen copy format. Components
-    /// out of range are clamped so extended-gamut samples never produce
-    /// invalid strings. `bareHex` drops the leading # (issue #168: some design
-    /// tools reject pasted values that carry it); it only affects `.hex`.
-    static func colorString(red: Double,
-                            green: Double,
-                            blue: Double,
-                            format: ColorCopyFormat,
-                            bareHex: Bool = false) -> String {
-        let r = min(max(red, 0), 1)
-        let g = min(max(green, 0), 1)
-        let b = min(max(blue, 0), 1)
-        switch format {
-        case .hex:
-            return String(format: bareHex ? "%02X%02X%02X" : "#%02X%02X%02X",
-                          Int((r * 255).rounded()),
-                          Int((g * 255).rounded()),
-                          Int((b * 255).rounded()))
-        case .rgb:
-            return String(format: "rgb(%d, %d, %d)",
-                          Int((r * 255).rounded()),
-                          Int((g * 255).rounded()),
-                          Int((b * 255).rounded()))
-        case .hsl:
-            let (h, s, l) = hsl(red: r, green: g, blue: b)
-            return String(format: "hsl(%d, %d%%, %d%%)",
-                          Int(h.rounded()),
-                          Int((s * 100).rounded()),
-                          Int((l * 100).rounded()))
-        case .swiftui:
-            // Source code, not prose: a comma here would paste something that
-            // does not compile, whatever region the reader is in.
-            return String(format: "Color(red: %.3f, green: %.3f, blue: %.3f)",
-                          locale: Locale(identifier: "en_US_POSIX"), r, g, b)
-        }
-    }
-
-    static func hsl(red: Double, green: Double, blue: Double) -> (hue: Double, saturation: Double, lightness: Double) {
-        let maxComponent = max(red, green, blue)
-        let minComponent = min(red, green, blue)
-        let delta = maxComponent - minComponent
-        let lightness = (maxComponent + minComponent) / 2
-
-        guard delta > 0.000001 else { return (0, 0, lightness) }
-
-        let saturation = delta / (1 - abs(2 * lightness - 1))
-        var hue: Double
-        if maxComponent == red {
-            hue = ((green - blue) / delta).truncatingRemainder(dividingBy: 6)
-        } else if maxComponent == green {
-            hue = (blue - red) / delta + 2
-        } else {
-            hue = (red - green) / delta + 4
-        }
-        hue *= 60
-        if hue < 0 { hue += 360 }
-        return (hue, min(max(saturation, 0), 1), lightness)
     }
 
     // MARK: - Quick launcher
@@ -262,6 +180,23 @@ enum QuickToolsSupport {
             && isEnabled
     }
 
+    /// The text a picture or clip copied on its own carries beside it: nothing,
+    /// or one link or media file name, as a browser or a chat copies an image.
+    /// Anything else, a cell's "example.com" or "2.4GHz" included, is text
+    /// that came with a picture of itself and still pastes plain.
+    static func isMediaTextFallback(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        guard !trimmed.contains(where: { $0.isWhitespace }) else { return false }
+        let lowercased = trimmed.lowercased()
+        if lowercased.hasPrefix("data:") || lowercased.hasPrefix("blob:")
+            || (trimmed.contains("://") && URL(string: trimmed)?.scheme != nil) { return true }
+        let name = trimmed as NSString
+        guard !name.deletingPathExtension.isEmpty, !name.pathExtension.isEmpty,
+              let type = UTType(filenameExtension: name.pathExtension.lowercased()) else { return false }
+        return type.conforms(to: .image) || type.conforms(to: .audiovisualContent) || type.conforms(to: .pdf)
+    }
+
     /// The payload as a web link for the optional open action. Limited to
     /// http and https on purpose: a scanned code must never be able to launch
     /// an arbitrary URL scheme (mailto, tel, custom app schemes and so on).
@@ -275,5 +210,61 @@ enum QuickToolsSupport {
               let host = url.host, !host.isEmpty
         else { return nil }
         return url
+    }
+}
+
+/// How big the copy card may get. Short values stay small. Longer values
+/// grow only until this cap, and anything past it scrolls inside the card.
+enum CopiedCardLayout {
+    static let maxCardWidth: CGFloat = 360
+    static let maxDetailHeight: CGFloat = 84
+    static let horizontalPadding: CGFloat = 28
+    static let verticalPadding: CGFloat = 20
+    static let titleRowHeight: CGFloat = 18
+    static let spacing: CGFloat = 6
+    static let openRowHeight: CGFloat = 26
+
+    struct Measurement: Equatable {
+        let cardSize: CGSize
+        let contentWidth: CGFloat
+        let detailHeight: CGFloat
+        let scrolls: Bool
+    }
+
+    static func measure(title: String,
+                        detail: String,
+                        showsOpen: Bool,
+                        screenWidth: CGFloat) -> Measurement {
+        let cap = min(maxCardWidth, max(180, screenWidth - 48))
+        let contentCap = cap - horizontalPadding
+        let titleWidth = min(contentCap, measuredWidth(title, semibold: true) + 28)
+        let detailWidth = min(contentCap, measuredWidth(detail, semibold: false))
+        let contentWidth = min(contentCap, max(titleWidth, detailWidth, 120))
+        let naturalDetailHeight = measuredHeight(detail, width: contentWidth)
+        let detailHeight = min(max(naturalDetailHeight, 16), maxDetailHeight)
+        let width = min(cap, contentWidth + horizontalPadding)
+        var height = verticalPadding + titleRowHeight + spacing + detailHeight
+        if showsOpen { height += openRowHeight }
+        return Measurement(cardSize: CGSize(width: width, height: height),
+                           contentWidth: contentWidth,
+                           detailHeight: detailHeight,
+                           scrolls: naturalDetailHeight > maxDetailHeight + 1)
+    }
+
+    private static func measuredWidth(_ text: String, semibold: Bool) -> CGFloat {
+        ceil(textRect(text, semibold: semibold,
+                      width: .greatestFiniteMagnitude).width)
+    }
+
+    private static func measuredHeight(_ text: String, width: CGFloat) -> CGFloat {
+        ceil(textRect(text, semibold: false, width: width).height)
+    }
+
+    private static func textRect(_ text: String, semibold: Bool, width: CGFloat) -> CGRect {
+        let font = NSFont.systemFont(ofSize: 12, weight: semibold ? .semibold : .regular)
+        return (text as NSString).boundingRect(
+            with: CGSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font])
     }
 }

@@ -6,9 +6,12 @@ import EventKit
 
 struct NotchCalendarView: View {
     let size: CGSize
+    @Environment(\.notchSettingsPreview) private var preview
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var calendar = NotchCalendarService.shared
     @ObservedObject private var permissions = Permissions.shared
+    @AppStorage(DefaultsKey.notchCalendarCountdown) private var countdownForEvery = false
+    @Environment(\.notchBand) private var band
     /// The day the month grid or the week strip is built around.
     @State private var focus = Date()
     @State private var selectedDay: Date?
@@ -16,7 +19,7 @@ struct NotchCalendarView: View {
     @State private var showingMonth = false
     private var text: NotchCalendarStrings { FeatureStrings.notchCalendar(l10n.language) }
     /// A month grid needs six rows beside an agenda; anything shorter shows
-    /// the week as a strip and the appointments as cards running sideways.
+    /// the week as a strip above a vertical agenda.
     private var showsMonth: Bool { size.height >= 300 && size.width >= 420 }
 
     var body: some View {
@@ -33,9 +36,7 @@ struct NotchCalendarView: View {
                                     .accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 12) {
                                     agendaHeader
-                                    ScrollView { appointmentList(now: context.date) }
-                                        .scrollIndicators(.automatic)
-                                        .id(selectedDay)
+                                    agenda(now: context.date)
                                 }
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             }
@@ -44,7 +45,7 @@ struct NotchCalendarView: View {
                         } else {
                             VStack(spacing: NotchLayout.rowSpacing) {
                                 weekStrip(now: context.date)
-                                appointmentRail(now: context.date)
+                                agenda(now: context.date)
                             }
                         }
                     }
@@ -52,60 +53,129 @@ struct NotchCalendarView: View {
                         if selectedDay == nil { focus = context.date }
                     }
                 }
+                // The month's name and the way through it head the page from
+                // the island's top row, the same in all three layouts.
+                .notchBand { monthTitle } trailing: { navigation }
+            } else if permissions.calendarAccess == nil {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 permissionCard
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .environment(\.locale, Locale(identifier: l10n.language.rawValue))
-        .onAppear { calendar.showMonth(focus) }
+        // Day and month names follow the app's language; the order of the
+        // date and the 12/24-hour clock follow the user's region.
+        .environment(\.locale, l10n.language.formattingLocale())
+        .onAppear { if ownsMonth { calendar.showMonth(focus) } }
         .onChange(of: focus) { previous, date in
             // A month read already covers every week of that month, so
             // moving the strip within it keeps the loaded events.
             if !Calendar.current.isDate(previous, equalTo: date, toGranularity: .month) { calendar.showMonth(date) }
         }
-        .onDisappear { calendar.showMonth(nil) }
+        // Escape returns from the month grid to the strip before the island closes.
+        .onChange(of: showingMonth && !showsMonth) { _, showing in
+            guard !preview else { return }
+            NotchService.shared.setPageLayer(.calendar, close: showing ? { showingMonth = false } : nil)
+        }
+        .onDisappear {
+            if ownsMonth { calendar.showMonth(nil) }
+            if !preview { NotchService.shared.setPageLayer(.calendar, close: nil); calendar.revealing = nil }
+        }
+    }
+
+    /// The month the service reads belongs to the island's own page; a preview
+    /// in Settings borrows it only while the island shows another page.
+    private var ownsMonth: Bool {
+        !preview || !(NotchService.shared.expanded && NotchService.shared.selected == .calendar)
     }
 
     private func monthView(now: Date) -> some View {
         NotchCalendarMonthView(month: focus, selectedDay: selectedDay, now: now,
-                               events: calendar.events, text: text, select: select, move: moveMonth) {
-            today(now: now)
-        } open: {
-            openCalendar()
-        }
+                               events: calendar.events, text: text, select: select)
     }
 
     private func weekStrip(now: Date) -> some View {
-        NotchCalendarWeekStrip(width: size.width, focus: focus, selectedDay: selectedDay, now: now,
-                               events: calendar.events, text: text, select: select) { offset in
-            guard let date = Calendar.current.date(byAdding: .day, value: offset * 7, to: focus) else { return }
-            selectedDay = Calendar.current.startOfDay(for: date)
-            focus = date
-        } today: {
-            today(now: now)
-        } week: {
+        NotchCalendarWeekStrip(focus: focus, selectedDay: selectedDay, now: now,
+                               events: calendar.events, text: text, select: select) {
             selectedDay = nil
             focus = now
-        } month: {
-            showingMonth = true
-        } open: {
-            openCalendar()
         }
     }
 
-    /// Picking a day, or Today, lands back on the strip with that day.
+    /// Picking a day lands back on the strip with that day.
     private func monthGrid(now: Date) -> some View {
         NotchCalendarMonthGrid(month: focus, selectedDay: selectedDay, now: now, height: size.height,
-                               events: calendar.events, text: text, select: { date in
+                               events: calendar.events, text: text) { date in
             select(date)
             showingMonth = false
-        }, move: moveMonth, today: {
-            today(now: now)
-            showingMonth = false
-        }, open: { openCalendar() }, week: {
-            showingMonth = false
-        })
+        }
+    }
+
+    /// The month the page shows, named in the language's own words: in full
+    /// where the row has room, abbreviated where the camera leaves less. Over
+    /// the week strip it opens the month grid, and over that grid it closes it.
+    private var monthTitle: some View {
+        let title = ViewThatFits(in: .horizontal) {
+            Text(focus, format: .dateTime.month(.wide).year())
+            Text(focus, format: .dateTime.month(.abbreviated).year())
+        }
+        .font(.system(size: 13, weight: .semibold))
+        .lineLimit(1)
+        // The row is drawn by the island, outside this page's own locale.
+        .environment(\.locale, l10n.language.formattingLocale())
+        return Group {
+            if showsMonth {
+                title.accessibilityAddTraits(.isHeader)
+            } else {
+                Button { showingMonth.toggle() } label: {
+                    title
+                        .padding(.horizontal, 7)
+                        .frame(height: 28)
+                        .background(.white.opacity(showingMonth ? 0.12 : 0),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(NotchButtonStyle(cornerRadius: 9))
+                .help(text.month)
+                .accessibilityHint(text.month)
+                .accessibilityAddTraits(showingMonth ? .isSelected : [])
+            }
+        }
+    }
+
+    /// Calendar itself follows the arrows where the row has room for four
+    /// buttons, the last one apart; the island's own update or pin give way
+    /// to it. Elsewhere an empty agenda offers it, and every appointment card
+    /// opens it as well.
+    private var rowOpensCalendar: Bool { !band.besideCamera || band.side >= 28 * 4 + 6 }
+
+    /// The arrows step by week over the strip and by month over a grid,
+    /// around the way back to today, as Calendar's own toolbar does.
+    private var navigation: some View {
+        let byWeek = !showsMonth && !showingMonth
+        return HStack(spacing: 6) {
+            HStack(spacing: 0) {
+                NotchIconButton(symbol: "chevron.left", title: byWeek ? text.previousWeek : text.previousMonth) {
+                    byWeek ? moveWeek(-1) : moveMonth(-1)
+                }
+                NotchIconButton(symbol: "circle.circle", title: text.today) {
+                    today(now: Date())
+                    showingMonth = false
+                }
+                NotchIconButton(symbol: "chevron.right", title: byWeek ? text.nextWeek : text.nextMonth) {
+                    byWeek ? moveWeek(1) : moveMonth(1)
+                }
+            }
+            if rowOpensCalendar {
+                NotchIconButton(symbol: "arrow.up.forward.app", title: text.openCalendar) { openCalendar() }
+            }
+        }
+    }
+
+    private func moveWeek(_ offset: Int) {
+        guard let date = Calendar.current.date(byAdding: .day, value: offset * 7, to: focus) else { return }
+        selectedDay = Calendar.current.startOfDay(for: date)
+        focus = date
     }
 
     private func moveMonth(_ offset: Int) {
@@ -152,12 +222,6 @@ struct NotchCalendarView: View {
         let events: [NotchCalendarEvent]
     }
 
-    private struct AgendaItem: Identifiable {
-        let event: NotchCalendarEvent
-        let day: Date
-        var id: String { "\(day.timeIntervalSinceReferenceDate)/\(event.id)" }
-    }
-
     private func groups(now: Date) -> [DayGroup] {
         let days = selectedDay.map { [$0] } ?? (0..<7).compactMap {
             Calendar.current.date(byAdding: .day, value: $0, to: Calendar.current.startOfDay(for: now))
@@ -167,14 +231,32 @@ struct NotchCalendarView: View {
             .filter { !$0.events.isEmpty }
     }
 
+    /// Scrolls once to the countdown's event opened from the closed island,
+    /// after the reload that opening the page starts has finished.
+    private func agenda(now: Date) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView { appointmentList(now: now) }
+                .scrollIndicators(.automatic)
+                .id(selectedDay)
+                .onChange(of: calendar.loading ? nil : calendar.revealing, initial: true) { _, target in
+                    guard !preview, let target else { return }
+                    DispatchQueue.main.async {
+                        guard !calendar.loading, calendar.revealing == target else { return }
+                        calendar.revealing = nil
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                }
+        }
+    }
+
     @ViewBuilder private func appointmentList(now: Date) -> some View {
         let groups = groups(now: now)
         let next = NotchCalendarSupport.next(calendar.events, now: now)
         if calendar.loading {
             ProgressView().controlSize(.small)
-                .frame(maxWidth: .infinity, minHeight: 150)
+                .frame(maxWidth: .infinity, minHeight: 72)
         } else if groups.isEmpty {
-            emptyAgenda.frame(maxWidth: .infinity, minHeight: 150)
+            emptyAgenda.frame(maxWidth: .infinity, minHeight: 72)
         } else {
             LazyVStack(alignment: .leading, spacing: 14) {
                 ForEach(groups, id: \.day) { group in
@@ -182,9 +264,13 @@ struct NotchCalendarView: View {
                         if selectedDay == nil { dayLabel(group.day, now: now) }
                         ForEach(group.events) { event in
                             NotchCalendarEventRow(event: event, day: group.day, now: now,
-                                                  isNext: event.id == next?.id, text: text) {
+                                                  isNext: event.id == next?.id, text: text,
+                                                  countdown: countdownChoice(event, now: now),
+                                                  choose: { calendar.setCountdown($0, for: event) },
+                                                  join: event.meetingURL == nil ? nil : { joinMeeting(event) }) {
                                 openCalendar(showing: event)
                             }
+                            .id(event.id)
                         }
                     }
                 }
@@ -193,30 +279,11 @@ struct NotchCalendarView: View {
         }
     }
 
-    /// Cards run sideways in as many rows as the remaining height holds.
-    @ViewBuilder private func appointmentRail(now: Date) -> some View {
-        let groups = groups(now: now)
-        let next = NotchCalendarSupport.next(calendar.events, now: now)
-        let height = max(0, size.height - NotchCalendarWeekStrip.height - NotchLayout.rowSpacing)
-        if calendar.loading {
-            ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if groups.isEmpty {
-            emptyAgenda.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            let items = groups.flatMap { group in group.events.map { AgendaItem(event: $0, day: group.day) } }
-            let rows = NotchLayout.railRows(count: items.count,
-                                            perRow: NotchLayout.railCapacity(width: size.width, itemWidth: 200, spacing: 8),
-                                            rowHeight: 84, spacing: 8, height: height)
-            let cardHeight = (height - CGFloat(rows - 1) * 8) / CGFloat(rows)
-            NotchRail(items: items, rows: rows, itemWidth: 200, width: size.width) { item in
-                NotchCalendarEventRow(event: item.event, day: item.day, now: now, isNext: item.event.id == next?.id,
-                                      text: text, showsDay: selectedDay == nil) {
-                    openCalendar(showing: item.event)
-                }
-                .frame(height: cardHeight)
-            }
-            .frame(height: height, alignment: .top)
-        }
+    /// Whether a timed event yet to start counts down on its own, or nil when
+    /// its menu has nothing to offer: the countdown for every event covers it.
+    private func countdownChoice(_ event: NotchCalendarEvent, now: Date) -> Bool? {
+        guard !countdownForEvery, !event.allDay, event.start > now, !event.countdownKey.isEmpty else { return nil }
+        return calendar.isChosen(event)
     }
 
     private func dayLabel(_ day: Date, now: Date) -> some View {
@@ -229,9 +296,15 @@ struct NotchCalendarView: View {
                 .font(.system(size: 26, weight: .light))
                 .foregroundStyle(.white.opacity(0.45))
                 .accessibilityHidden(true)
-            Text(selectedDay == nil ? text.empty : text.emptyDay)
-                .font(.system(size: 12)).foregroundStyle(.white.opacity(0.65))
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(selectedDay == nil ? text.empty : text.emptyDay)
+                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.65))
+                    .fixedSize(horizontal: false, vertical: true)
+                // With no card to open it from and no room for it in the row.
+                if !rowOpensCalendar {
+                    NotchPillButton(title: text.openCalendar) { openCalendar() }
+                }
+            }
         }
         .padding(.horizontal, 12)
     }
@@ -275,6 +348,11 @@ struct NotchCalendarView: View {
             NSWorkspace.shared.openApplication(at: application, configuration: configuration)
         }
     }
+
+    private func joinMeeting(_ event: NotchCalendarEvent) {
+        guard let url = event.meetingURL else { return }
+        NSWorkspace.shared.open(url)
+    }
 }
 
 private struct NotchCalendarDayLabel: View {
@@ -303,8 +381,11 @@ private struct NotchCalendarEventRow: View {
     let now: Date
     let isNext: Bool
     let text: NotchCalendarStrings
-    /// Cards in the rail name their day; a list already groups by it.
-    var showsDay = false
+    /// Whether the event counts down on its own; nil when it cannot.
+    let countdown: Bool?
+    let choose: (Bool) -> Void
+    /// Opens a Teams, Zoom or Google Meet link from the event's menu.
+    var join: (() -> Void)? = nil
     let open: () -> Void
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -316,32 +397,23 @@ private struct NotchCalendarEventRow: View {
             .buttonStyle(NotchButtonStyle(cornerRadius: 11, lifts: false))
             .help(text.openCalendar)
             .accessibilityHint(text.openCalendar)
+            .modifier(NotchCalendarEventMenu(chosen: countdown, text: text, choose: choose, join: join,
+                                             openInCalendar: open))
     }
 
     private var card: some View {
-        HStack(alignment: .top, spacing: 9) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(event.color.color)
-                .frame(width: 3)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                if showsDay || ongoing || isNext {
-                    HStack(spacing: 6) {
-                        if showsDay {
-                            NotchCalendarDayLabel(day: day, now: now, text: text)
-                        }
-                        if ongoing || isNext {
-                            Text(ongoing ? text.ongoing : text.next)
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(ongoing ? .mint : .white.opacity(0.7))
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                Text(event.title.isEmpty ? text.untitled : event.title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(ended ? 0.65 : 1))
-                    .lineLimit(2)
+        VStack(alignment: .leading, spacing: 4) {
+            if ongoing || isNext {
+                Text(ongoing ? text.ongoing : text.next)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(ongoing ? .mint : .white.opacity(0.7))
+                    .lineLimit(1)
+            }
+            Text(event.title.isEmpty ? text.untitled : event.title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(ended ? 0.65 : 1))
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Group {
                     if event.allDay {
                         Text(text.allDay)
@@ -354,20 +426,35 @@ private struct NotchCalendarEventRow: View {
                             + Text(" → ") + Text(event.end, format: .dateTime.day().month(.abbreviated).hour().minute())
                     }
                 }
-                .font(.system(size: 11)).monospacedDigit()
-                .foregroundStyle(.white.opacity(0.75))
-                .lineLimit(1)
-                Text(event.calendar)
-                    .font(.system(size: 10)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
-                if !event.location.isEmpty {
-                    Label(event.location, systemImage: "mappin")
-                        .font(.system(size: 10)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
+                // The mark of an event chosen to count down on its own.
+                if countdown == true {
+                    Image(systemName: "timer")
+                        .accessibilityLabel(text.countdown)
+                }
+                if join != nil {
+                    Image(systemName: "video")
+                        .accessibilityLabel(text.joinMeeting)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(.system(size: 11)).monospacedDigit()
+            .foregroundStyle(.white.opacity(0.75))
+            Text(event.calendar)
+                .font(.system(size: 10)).foregroundStyle(.white.opacity(0.5)).lineLimit(1)
+            if !event.location.isEmpty {
+                Label(event.location, systemImage: "mappin")
+                    .font(.system(size: 10)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 12)
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 2).fill(event.color.color)
+                .frame(width: 3)
+                .accessibilityHidden(true)
         }
         .padding(10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(event.color.color.opacity(ongoing ? 0.2 : 0.1),
                     in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay {
@@ -375,6 +462,67 @@ private struct NotchCalendarEventRow: View {
                 .strokeBorder(.white.opacity(contrast == .increased ? 0.5 : ongoing ? 0.16 : 0.05), lineWidth: 0.75)
         }
         .clipped()
+    }
+}
+
+/// Join first when a meeting link exists, then Open Calendar, then Add/Remove
+/// Countdown when that choice is available, then the island's own Explore /
+/// Keep Open / Settings. Join is additive, never a replacement for those.
+private struct NotchCalendarEventMenu: ViewModifier {
+    let chosen: Bool?
+    let text: NotchCalendarStrings
+    let choose: (Bool) -> Void
+    let join: (() -> Void)?
+    let openInCalendar: () -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if join == nil, chosen == nil {
+            content
+        } else {
+            content
+                .contextMenu {
+                    if let join {
+                        Button(text.joinMeeting, action: join)
+                    }
+                    Button(text.openCalendar, action: openInCalendar)
+                    if let chosen {
+                        Button(chosen ? text.removeCountdown : text.addCountdown) { choose(!chosen) }
+                    }
+                    Divider()
+                    NotchIslandContextMenu()
+                }
+                .modifier(NotchJoinAccessibilityAction(join: join, title: text.joinMeeting))
+                .modifier(NotchCountdownAccessibilityAction(chosen: chosen, text: text, choose: choose))
+        }
+    }
+}
+
+private struct NotchJoinAccessibilityAction: ViewModifier {
+    let join: (() -> Void)?
+    let title: String
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let join {
+            content.accessibilityAction(named: Text(title), join)
+        } else {
+            content
+        }
+    }
+}
+
+private struct NotchCountdownAccessibilityAction: ViewModifier {
+    let chosen: Bool?
+    let text: NotchCalendarStrings
+    let choose: (Bool) -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let chosen {
+            content.accessibilityAction(named: Text(chosen ? text.removeCountdown : text.addCountdown)) {
+                choose(!chosen)
+            }
+        } else {
+            content
+        }
     }
 }
 

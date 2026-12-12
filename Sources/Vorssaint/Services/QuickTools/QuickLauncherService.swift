@@ -62,6 +62,10 @@ final class QuickLauncherService: ObservableObject {
     /// menu bar popover is never involved.
     @Published private(set) var activeUtility: QuickLauncherItem?
     @Published private(set) var selectedIndex: Int?
+    /// Where the keyboard moved the selection, which the island's rail
+    /// scrolls to. Hover clears it: centering a hovered tile slid the next
+    /// one under the pointer, and the rail kept scrolling by itself.
+    @Published private(set) var keyboardIndex: Int?
     @Published private(set) var presentationID = UUID()
     @Published private(set) var hiddenItemsRaw: String = UserDefaults.standard.string(
         forKey: DefaultsKey.quickLauncherHiddenItems) ?? ""
@@ -170,6 +174,7 @@ final class QuickLauncherService: ObservableObject {
         isEditing = false
         editingOptionsItem = nil
         selectedIndex = visibleItems.isEmpty ? nil : 0
+        keyboardIndex = selectedIndex
     }
 
     func refreshAvailability() {
@@ -253,10 +258,14 @@ final class QuickLauncherService: ObservableObject {
                                                     count: count,
                                                     flow: flow,
                                                     direction: direction)
+        keyboardIndex = selectedIndex
     }
 
+    /// The pointer's selection. The hovered tile is already in view, so the
+    /// rail stays where it is.
     func select(_ item: QuickLauncherItem) {
         selectedIndex = visibleItems.firstIndex(of: item)
+        keyboardIndex = nil
     }
 
     func run(_ item: QuickLauncherItem) {
@@ -328,7 +337,7 @@ final class QuickLauncherService: ObservableObject {
     /// Borderless panels refuse key status by default, and the launcher needs
     /// it for arrows, digits and Esc. Borderless also removes the invisible
     /// title-bar strip that would swallow clicks on the header controls.
-    private final class KeyableLauncherPanel: NSPanel {
+    private final class KeyableLauncherPanel: OverlayPanel {
         override var canBecomeKey: Bool { true }
     }
 
@@ -376,6 +385,10 @@ final class QuickLauncherService: ObservableObject {
     func handlePanelKey(_ event: NSEvent,
                         flow: QuickToolsSupport.GridFlow = .rows(columns: QuickLauncherService.columns)) -> NSEvent? {
         if event.keyCode == UInt16(kVK_Escape) {
+            // While an input method is composing in a utility's field, Esc
+            // belongs to it and drops the candidate; the launcher takes the
+            // next one.
+            if (event.window?.firstResponder as? NSTextView)?.hasMarkedText() == true { return event }
             if activeUtility != nil {
                 activeUtility = nil
             } else if editingOptionsItem != nil {
@@ -484,15 +497,15 @@ final class QuickLauncherService: ObservableObject {
 
     private static func digitIndex(for keyCode: UInt16) -> Int? {
         switch Int(keyCode) {
-        case kVK_ANSI_1: return 0
-        case kVK_ANSI_2: return 1
-        case kVK_ANSI_3: return 2
-        case kVK_ANSI_4: return 3
-        case kVK_ANSI_5: return 4
-        case kVK_ANSI_6: return 5
-        case kVK_ANSI_7: return 6
-        case kVK_ANSI_8: return 7
-        case kVK_ANSI_9: return 8
+        case kVK_ANSI_1, kVK_ANSI_Keypad1: return 0
+        case kVK_ANSI_2, kVK_ANSI_Keypad2: return 1
+        case kVK_ANSI_3, kVK_ANSI_Keypad3: return 2
+        case kVK_ANSI_4, kVK_ANSI_Keypad4: return 3
+        case kVK_ANSI_5, kVK_ANSI_Keypad5: return 4
+        case kVK_ANSI_6, kVK_ANSI_Keypad6: return 5
+        case kVK_ANSI_7, kVK_ANSI_Keypad7: return 6
+        case kVK_ANSI_8, kVK_ANSI_Keypad8: return 7
+        case kVK_ANSI_9, kVK_ANSI_Keypad9: return 8
         default: return nil
         }
     }

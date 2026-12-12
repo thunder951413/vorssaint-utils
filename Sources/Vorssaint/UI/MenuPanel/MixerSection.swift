@@ -6,14 +6,17 @@ import SwiftUI
 
 /// Per-app volume sliders, the mixer macOS never shipped. Shows every app
 /// holding an audio connection (a green dot marks the ones playing right now).
-/// 100% is untouched passthrough; below it attenuates and above it (up to 200%)
-/// boosts, with the slider and percentage turning amber in the boost range.
+/// The slider attenuates below 100% and boosts up to 200%. An explicit reset
+/// restores direct playback when the app has no output route to enforce.
 struct MixerSection: View {
     @Environment(\.notchPresentation) private var inNotch
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var mixer = AppVolumeMixer.shared
     @ObservedObject private var inputManager = AudioInputDeviceManager.shared
+    @ObservedObject private var audioPriority = AudioPriorityService.shared
     @ObservedObject private var micMute = MicMuteService.shared
+    @AppStorage(DefaultsKey.liquidGlassEnabled) private var windowsGlass = false
+    @AppStorage(DefaultsKey.notchLiquidGlassEnabled) private var islandGlass = false
     @AppStorage(DefaultsKey.mixerAppArrangement)
     private var arrangementValue = ""
     @AppStorage(DefaultsKey.mixerHideInactiveApps)
@@ -26,36 +29,53 @@ struct MixerSection: View {
     @State private var draggingAppID: String?
     @State private var dropTarget: MixerAppDropTarget?
     var collapsible = true
+    var settingsMode = false
+
+    private var glassEnabled: Bool {
+        LiquidGlassSupport.isEnabled(inNotch: inNotch, windows: windowsGlass, island: islandGlass)
+    }
 
     var body: some View {
-        PanelSection(.mixer, title: l10n.s.mixerSection, collapsible: collapsible) {
-            VStack(alignment: .leading, spacing: 8) {
-                audioDevicesSection
-
-                if AppVolumeMixer.isSupported, (!visibleApps.isEmpty || mixer.needsPermission) {
-                    Divider()
+        Group {
+            if settingsMode {
+                SettingsCard(title: l10n.s.mixerSection) {
+                    mixerControls
                 }
-
-                if !AppVolumeMixer.isSupported {
-                    emptyLabel(l10n.s.mixerUnavailable)
-                } else if mixer.needsPermission {
-                    permissionHint
-                } else if visibleApps.isEmpty {
-                    emptyLabel(l10n.s.mixerEmpty)
-                } else {
-                    mixerRows
+            } else {
+                PanelSection(.mixer, title: l10n.s.mixerSection, collapsible: collapsible) {
+                    mixerControls.panelCard(interactive: false)
                 }
-
-                Divider()
-                optionsDisclosure
             }
-            .panelCard(interactive: false)
         }
         .onReceive(NSApplication.shared.publisher(for: \.effectiveAppearance, options: [.new])) { _ in
             refreshSliderTint()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NSSystemColorsDidChangeNotification"))) { _ in
             refreshSliderTint()
+        }
+        .onAppear { mixer.refreshApps() }
+    }
+
+    private var mixerControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            audioDevicesSection
+
+            if AppVolumeMixer.isSupported, (!visibleApps.isEmpty || mixer.needsPermission) {
+                Divider()
+            }
+
+            if !AppVolumeMixer.isSupported {
+                emptyLabel(l10n.s.mixerUnavailable)
+            } else if mixer.needsPermission {
+                permissionHint
+            } else if visibleApps.isEmpty {
+                emptyLabel(l10n.s.mixerEmpty)
+            } else {
+                mixerRows
+            }
+
+            Divider()
+            optionsDisclosure
         }
     }
 
@@ -92,7 +112,7 @@ struct MixerSection: View {
             .buttonStyle(.plain)
 
             if optionsExpanded {
-                MixerOptionsControls()
+                MixerOptionsControls(includeSharedAudioFeatures: !settingsMode)
                     .padding(.leading, 19)
             }
         }
@@ -137,10 +157,9 @@ struct MixerSection: View {
             }
 
             if let volume = mixer.systemOutputVolume {
+                let showsMute = mixer.systemOutputMuted == true || (!mixer.outputIsMonitorSpeakers && volume <= 0.001)
                 HStack(spacing: 8) {
-                    Image(systemName: mixer.systemOutputMuted == true || volume <= 0.001
-                          ? "speaker.slash.fill"
-                          : "speaker.wave.2.fill")
+                    Image(systemName: showsMute ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 16)
@@ -150,16 +169,17 @@ struct MixerSection: View {
                                       boostTint: normalSliderTint,
                                       isBoosting: false,
                                       accentRevision: accentRevision,
+                                      glassEnabled: glassEnabled,
                                       maximum: 1,
                                       accessibilityLabel: l10n.s.mixerSystemOutputTitle)
 
-                    EditableVolumePercent(currentPercent: Int((volume * 100).rounded()),
+                    EditableVolumePercent(currentPercent: MixerRoutingSupport.displayPercent(forVolume: volume),
                                           maximumPercent: 100,
                                           width: 36,
                                           editorID: "system-output",
                                           editingID: $editingVolumeID,
                                           accessibilityLabel: l10n.s.mixerSystemOutputTitle) {
-                        Text("\(Int((volume * 100).rounded()))%")
+                        Text("\(MixerRoutingSupport.displayPercent(forVolume: volume))%")
                             .font(.system(size: 10.5, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -239,8 +259,12 @@ struct MixerSection: View {
     }
 
     private func setSystemOutputVolume(_ value: Double) {
-        if inNotch { mixer.requestOutputAdjustment(volume: value) }
-        else { mixer.setCurrentOutputVolume(value) }
+        if inNotch {
+            // The slider shows the level; the island's header need not repeat it.
+            NotchService.shared.noteOwnLevelAdjustment(.volume)
+        }
+        // Both panels share the key queue, so a drag supersedes an older key.
+        mixer.requestOutputAdjustment(volume: value)
     }
 
     private var systemOutputVolumeBinding: Binding<Double> {
@@ -285,7 +309,8 @@ struct MixerSection: View {
                         Text(inputDeviceTitle(device))
                             .tag(device.uid)
                     }
-                    if let selected = inputManager.preferredInputDeviceUID,
+                    if !audioPriority.inputPriorityEnabled,
+                       let selected = inputManager.preferredInputDeviceUID,
                        inputManager.preferredUnavailable {
                         Text(l10n.s.mixerInputUnavailable)
                             .tag(selected)
@@ -300,8 +325,9 @@ struct MixerSection: View {
             }
 
             if let volume = inputManager.inputVolume {
+                let valueLabel = MixerRoutingSupport.inputPercentText(forVolume: volume)
                 HStack(spacing: 8) {
-                    Image(systemName: volume <= 0.001 ? "mic.slash.fill" : "mic.fill")
+                    Image(systemName: volume == 0 ? "mic.slash.fill" : "mic.fill")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 16)
@@ -311,16 +337,19 @@ struct MixerSection: View {
                                       boostTint: normalSliderTint,
                                       isBoosting: false,
                                       accentRevision: accentRevision,
+                                      glassEnabled: glassEnabled,
                                       maximum: 1,
-                                      accessibilityLabel: l10n.s.mixerInputTitle)
+                                      accessibilityLabel: l10n.s.mixerInputTitle,
+                                      valueLabel: valueLabel)
 
-                    EditableVolumePercent(currentPercent: Int((volume * 100).rounded()),
+                    EditableVolumePercent(currentPercent: MixerRoutingSupport.displayPercent(forVolume: volume),
                                           maximumPercent: 100,
                                           width: 36,
                                           editorID: "microphone-input",
                                           editingID: $editingVolumeID,
-                                          accessibilityLabel: l10n.s.mixerInputTitle) {
-                        Text("\(Int((volume * 100).rounded()))%")
+                                          accessibilityLabel: l10n.s.mixerInputTitle,
+                                          valueLabel: valueLabel, inputVolume: volume) {
+                        Text(valueLabel)
                             .font(.system(size: 10.5, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -333,21 +362,35 @@ struct MixerSection: View {
 
             if inputManager.inputDevices.isEmpty {
                 inputMessage(l10n.s.mixerInputNoDevices, systemImage: "mic.slash")
-            } else if inputManager.preferredUnavailable {
+            } else if !audioPriority.inputPriorityEnabled, inputManager.preferredUnavailable {
                 inputMessage(l10n.s.mixerInputFallback, systemImage: "mic.badge.xmark")
             } else if let lastError = inputManager.lastError {
                 inputMessage(String(format: l10n.s.mixerInputErrorFormat, lastError),
                              systemImage: "exclamationmark.triangle")
+            }
+            if let warning = micMute.warning {
+                inputMessage(warning.message, systemImage: "exclamationmark.triangle")
             }
         }
     }
 
     private var inputSelectionBinding: Binding<String> {
         Binding(
-            get: { inputManager.preferredInputDeviceUID ?? MixerRoutingSupport.systemDefaultSelectionID },
+            get: {
+                return MixerRoutingSupport.selectedInputDeviceUID(
+                    preferredUID: inputManager.preferredInputDeviceUID,
+                    currentUID: inputManager.currentInputDeviceUID,
+                    priorityIsActive: audioPriority.inputPriorityEnabled)
+                    ?? MixerRoutingSupport.systemDefaultSelectionID
+            },
             set: { selection in
-                inputManager.setPreferredInputDeviceUID(
-                    selection == MixerRoutingSupport.systemDefaultSelectionID ? nil : selection)
+                if audioPriority.inputPriorityEnabled {
+                    guard selection != MixerRoutingSupport.systemDefaultSelectionID else { return }
+                    inputManager.setCurrentInputDeviceUID(selection)
+                } else {
+                    inputManager.setPreferredInputDeviceUID(
+                        selection == MixerRoutingSupport.systemDefaultSelectionID ? nil : selection)
+                }
             }
         )
     }
@@ -395,7 +438,7 @@ struct MixerSection: View {
     @ViewBuilder
     private var mixerRows: some View {
 #if compiler(>=6.2)
-        if #available(macOS 26.0, *), LiquidGlassSupport.isEnabled() {
+        if #available(macOS 26.0, *), glassEnabled {
             GlassEffectContainer(spacing: 8) {
                 rowList
             }
@@ -413,6 +456,7 @@ struct MixerSection: View {
             MixerRow(app: app,
                      normalTint: normalSliderTint,
                      accentRevision: accentRevision,
+                     glassEnabled: glassEnabled,
                      editingVolumeID: $editingVolumeID,
                      isPinned: arrangement.isPinned(app.persistenceID),
                      togglePin: { updateArrangement { $0.togglePin(app.persistenceID ?? "") } },
@@ -437,7 +481,6 @@ struct MixerSection: View {
                                     visibleIDs: visibleApps.compactMap(\.persistenceID))
                         }
                     }))
-                .help(FeatureStrings.mixer(l10n.language).arrange)
         }
     }
 
@@ -503,7 +546,6 @@ struct MixerSection: View {
 struct MixerOptionsControls: View {
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var mixer = AppVolumeMixer.shared
-    @ObservedObject private var outputSwitcher = SoundOutputSwitcher.shared
     @ObservedObject private var preciseVolumeRoller = PreciseVolumeRollerService.shared
     @ObservedObject private var permissions = Permissions.shared
     @AppStorage(DefaultsKey.mixerHideInactiveApps)
@@ -514,10 +556,8 @@ struct MixerOptionsControls: View {
     private var headphonesDisconnectVolumePercent = Defaults.defaultMixerHeadphonesDisconnectVolumePercent
     @AppStorage(DefaultsKey.preciseVolumeRollerEnabled)
     private var preciseVolumeRollerEnabled = false
-    @AppStorage(DefaultsKey.soundOutputSwitcherEnabled)
-    private var soundOutputSwitcherEnabled = false
-    @State private var soundOutputSwitcherUIDs: [String] = []
     @State private var showListChooser = false
+    var includeSharedAudioFeatures = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -526,24 +566,16 @@ struct MixerOptionsControls: View {
             }
             headphoneDisconnectProtectionToggle
             preciseVolumeRollerToggle
-            if AppFeature.soundOutputSwitcher.isAvailable {
-                soundOutputSwitcherControls
+            if includeSharedAudioFeatures, AppFeature.soundOutputSwitcher.isAvailable {
+                SoundOutputSwitcherControls()
+            }
+            if includeSharedAudioFeatures, AppFeature.audioPriority.isAvailable {
+                AudioPriorityDisclosure()
             }
             if AppVolumeMixer.isSupported, !listChoices.isEmpty {
                 listVisibilityFooter
             }
         }
-        .onAppear {
-            soundOutputSwitcherUIDs = SoundOutputSwitcher.shared.selectedDeviceUIDs()
-        }
-    }
-
-    private var universalOutputDevices: [MixerOutputDevice] {
-        mixer.outputDevices.filter(\.canBeDefaultOutput)
-    }
-
-    private func outputDeviceTitle(_ device: MixerOutputDevice) -> String {
-        device.isDefault ? "\(device.name) (\(l10n.s.mixerOutputCurrent))" : device.name
     }
 
     private func inputMessage(_ text: String, systemImage: String) -> some View {
@@ -627,87 +659,6 @@ struct MixerOptionsControls: View {
         }
     }
 
-    private var soundOutputSwitcherControls: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Toggle(l10n.s.soundOutputSwitcherEnable, isOn: $soundOutputSwitcherEnabled)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11.5, weight: .medium))
-                .onChange(of: soundOutputSwitcherEnabled) { _, enabled in
-                    if enabled, soundOutputSwitcherUIDs.isEmpty,
-                       let current = mixer.currentOutputDeviceUID,
-                       universalOutputDevices.contains(where: { $0.uid == current }) {
-                        setSoundOutputSwitcherUIDs([current])
-                    }
-                    SoundOutputSwitcher.shared.syncWithPreferences()
-                }
-
-            Text(l10n.s.soundOutputSwitcherCaption)
-                .font(.system(size: 9.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if soundOutputSwitcherEnabled {
-                ShortcutPreferenceRow(role: .soundOutputSwitcher,
-                                      isEnabled: soundOutputSwitcherEnabled,
-                                      additionalConflict: WindowLayoutService.shared.shortcutConflictTitle) {
-                    SoundOutputSwitcher.shared.syncWithPreferences()
-                }
-                if outputSwitcher.registrationFailed {
-                    inputMessage(l10n.s.shortcutUnavailable, systemImage: "keyboard.badge.ellipsis")
-                }
-                if outputSwitcher.lastSwitchFailed {
-                    inputMessage(l10n.s.soundOutputSwitcherNoAvailableSelection,
-                                 systemImage: "speaker.badge.exclamationmark")
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(l10n.s.soundOutputSwitcherDevices)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-
-                    if universalOutputDevices.isEmpty {
-                        inputMessage(l10n.s.mixerSystemOutputNoDevices, systemImage: "speaker.slash")
-                    } else {
-                        ForEach(universalOutputDevices) { device in
-                            Toggle(isOn: soundOutputSwitcherSelectionBinding(for: device.uid)) {
-                                Text(outputDeviceTitle(device))
-                                    .font(.system(size: 10.5))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            .toggleStyle(.checkbox)
-                            .controlSize(.small)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func soundOutputSwitcherSelectionBinding(for uid: String) -> Binding<Bool> {
-        Binding(
-            get: { soundOutputSwitcherUIDs.contains(uid) },
-            set: { selected in
-                var next = soundOutputSwitcherUIDs
-                if selected {
-                    if !next.contains(uid) { next.append(uid) }
-                } else {
-                    next.removeAll { $0 == uid }
-                }
-                let visibleOrder = universalOutputDevices.map(\.uid)
-                let visible = visibleOrder.filter { next.contains($0) }
-                let unavailable = next.filter { !visibleOrder.contains($0) }
-                setSoundOutputSwitcherUIDs(visible + unavailable)
-            }
-        )
-    }
-
-    private func setSoundOutputSwitcherUIDs(_ uids: [String]) {
-        let sanitized = Defaults.sanitizedSoundOutputSwitcherDeviceUIDs(uids)
-        soundOutputSwitcherUIDs = sanitized
-        SoundOutputSwitcher.shared.setSelectedDeviceUIDs(sanitized)
-    }
-
     /// One entry per app the list knows about: visible rows checked, hidden
     /// apps unchecked, everything in one alphabetical run so the menu reads
     /// like the list itself.
@@ -728,7 +679,8 @@ struct MixerOptionsControls: View {
         var seen = Set<String>()
         var choices = mixer.hiddenApps.map { hidden -> MixerListChoice in
             seen.insert(hidden.id)
-            return MixerListChoice(id: hidden.id, name: hidden.name, isListed: false, canToggle: true)
+            return MixerListChoice(id: hidden.id, name: hidden.displayName(otherAudioName: l10n.s.mixerOtherAudioName),
+                                   isListed: false, canToggle: true)
         }
         for app in mixer.apps {
             let id = app.persistenceID ?? app.id
@@ -820,6 +772,118 @@ struct MixerOptionsControls: View {
     }
 }
 
+/// The same output-switcher preferences in the menu panel and Settings.
+struct SoundOutputSwitcherControls: View {
+    @ObservedObject private var l10n = L10n.shared
+    @ObservedObject private var mixer = AppVolumeMixer.shared
+    @ObservedObject private var outputSwitcher = SoundOutputSwitcher.shared
+    @AppStorage(DefaultsKey.soundOutputSwitcherEnabled)
+    private var enabled = false
+    @State private var selectedUIDs: [String] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle(l10n.s.soundOutputSwitcherEnable, isOn: $enabled)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11.5, weight: .medium))
+                .onChange(of: enabled) { _, isEnabled in
+                    if isEnabled, selectedUIDs.isEmpty,
+                       let current = mixer.currentOutputDeviceUID,
+                       universalOutputDevices.contains(where: { $0.uid == current }) {
+                        setSelectedUIDs([current])
+                    }
+                    outputSwitcher.syncWithPreferences()
+                }
+
+            Text(l10n.s.soundOutputSwitcherCaption)
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if enabled {
+                ShortcutPreferenceRow(role: .soundOutputSwitcher,
+                                      isEnabled: enabled,
+                                      additionalConflict: WindowLayoutService.shared.shortcutConflictTitle) {
+                    outputSwitcher.syncWithPreferences()
+                }
+                if outputSwitcher.registrationFailed {
+                    inputMessage(l10n.s.shortcutUnavailable, systemImage: "keyboard.badge.ellipsis")
+                }
+                if outputSwitcher.lastSwitchFailed {
+                    inputMessage(l10n.s.soundOutputSwitcherNoAvailableSelection,
+                                 systemImage: "speaker.badge.exclamationmark")
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.s.soundOutputSwitcherDevices)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+
+                    if universalOutputDevices.isEmpty {
+                        inputMessage(l10n.s.mixerSystemOutputNoDevices, systemImage: "speaker.slash")
+                    } else {
+                        ForEach(universalOutputDevices) { device in
+                            Toggle(isOn: selectionBinding(for: device.uid)) {
+                                Text(outputDeviceTitle(device))
+                                    .font(.system(size: 10.5))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .toggleStyle(.checkbox)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear { selectedUIDs = outputSwitcher.selectedDeviceUIDs() }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: RunLoop.main)) { _ in
+            selectedUIDs = outputSwitcher.selectedDeviceUIDs()
+        }
+    }
+
+    private var universalOutputDevices: [MixerOutputDevice] {
+        mixer.outputDevices.filter(\.canBeDefaultOutput)
+    }
+
+    private func outputDeviceTitle(_ device: MixerOutputDevice) -> String {
+        device.isDefault ? "\(device.name) (\(l10n.s.mixerOutputCurrent))" : device.name
+    }
+
+    private func inputMessage(_ text: String, systemImage: String) -> some View {
+        Label(text, systemImage: systemImage)
+            .font(.system(size: 9.5))
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func selectionBinding(for uid: String) -> Binding<Bool> {
+        Binding(
+            get: { selectedUIDs.contains(uid) },
+            set: { selected in
+                var next = selectedUIDs
+                if selected {
+                    if !next.contains(uid) { next.append(uid) }
+                } else {
+                    next.removeAll { $0 == uid }
+                }
+                let visibleOrder = universalOutputDevices.map(\.uid)
+                let visible = visibleOrder.filter { next.contains($0) }
+                let unavailable = next.filter { !visibleOrder.contains($0) }
+                setSelectedUIDs(visible + unavailable)
+            }
+        )
+    }
+
+    private func setSelectedUIDs(_ uids: [String]) {
+        let sanitized = Defaults.sanitizedSoundOutputSwitcherDeviceUIDs(uids)
+        selectedUIDs = sanitized
+        outputSwitcher.setSelectedDeviceUIDs(sanitized)
+    }
+}
+
 private struct MixerRow: View {
     @ObservedObject private var mixer = AppVolumeMixer.shared
     @ObservedObject private var l10n = L10n.shared
@@ -827,6 +891,7 @@ private struct MixerRow: View {
     let app: MixerApp
     let normalTint: Color
     let accentRevision: Int
+    let glassEnabled: Bool
     @Binding var editingVolumeID: String?
     let isPinned: Bool
     let togglePin: () -> Void
@@ -834,13 +899,13 @@ private struct MixerRow: View {
     let moveDown: (() -> Void)?
 
     private var arrangementStrings: MixerFeatureStrings { FeatureStrings.mixer(l10n.language) }
+    private var sharingStrings: MixerScreenSharingStrings { .localized(l10n.language) }
 
     /// Warm accent to flag the boost range, darkened in Light Mode for contrast.
     private var boostColor: Color { PanelMetricColor.orange(for: colorScheme) }
-    /// Tie the visual state to the displayed percentage, so "amber" and ">100%"
-    /// always agree and the reset hides exactly when the row reads 100%.
+    /// Tie the boost color to the displayed percentage.
     private var isBoosting: Bool { (app.volume * 100).rounded() > 100 }
-    private var isAtUnity: Bool { (app.volume * 100).rounded() == 100 }
+    private var canResetVolume: Bool { mixer.canResetVolume(for: app) }
 
     /// SoundSource-sized icon spanning the row's two lines (issue #166); the
     /// bitmap must be requested at this size or the upscale looks blurry.
@@ -861,6 +926,7 @@ private struct MixerRow: View {
                         .offset(x: -1, y: -1)
                 }
             }
+            .help(arrangementStrings.arrange)
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
@@ -868,6 +934,7 @@ private struct MixerRow: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(arrangementStrings.arrange)
 
                     if isPinned {
                         Image(systemName: "pin.fill")
@@ -884,8 +951,8 @@ private struct MixerRow: View {
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize()
-                        .help(isPinned ? arrangementStrings.unpin : arrangementStrings.pin)
-                        .accessibilityLabel("\(isPinned ? arrangementStrings.unpin : arrangementStrings.pin): \(app.name)")
+                        .help(arrangementStrings.actions)
+                        .accessibilityLabel("\(arrangementStrings.actions): \(app.name)")
                     }
                     if !app.isBypassed {
                         outputPicker
@@ -893,13 +960,10 @@ private struct MixerRow: View {
                 }
 
                 if app.isBypassed {
-                    // Zoom and pro audio apps are listed but never tapped
-                    // (issue #177): the row explains itself instead of the
-                    // app silently missing from the mixer.
-                    Text(l10n.s.mixerBypassedCaption)
+                    Text(app.supportsVolumeOverride ? sharingStrings.protectedCaption : l10n.s.mixerBypassedCaption)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(app.supportsVolumeOverride ? nil : 2)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     HStack(spacing: 8) {
@@ -908,10 +972,11 @@ private struct MixerRow: View {
                                           boostTint: boostColor,
                                           isBoosting: isBoosting,
                                           accentRevision: accentRevision,
+                                          glassEnabled: glassEnabled,
                                           maximum: AppVolumeMixer.maxVolume,
                                           accessibilityLabel: app.name)
 
-                        EditableVolumePercent(currentPercent: Int((app.volume * 100).rounded()),
+                        EditableVolumePercent(currentPercent: MixerRoutingSupport.displayPercent(forVolume: app.volume),
                                               maximumPercent: Int(AppVolumeMixer.maxVolume * 100),
                                               width: 42,
                                               editorID: "app:\(app.id)",
@@ -923,17 +988,17 @@ private struct MixerRow: View {
                                         .font(.system(size: 8, weight: .bold))
                                         .foregroundStyle(boostColor)
                                 }
-                                Text("\(Int((app.volume * 100).rounded()))%")
+                                Text("\(MixerRoutingSupport.displayPercent(forVolume: app.volume))%")
                                     .font(.system(size: 10.5, weight: .medium))
                                     .monospacedDigit()
                                     .foregroundStyle(isBoosting ? boostColor : Color.secondary)
                             }
                         } onCommit: {
-                            mixer.setVolume($0, for: app)
+                            mixer.setVolume($0, for: app, keepingUnityTap: false)
                         }
 
                         Button {
-                            mixer.setVolume(1, for: app)
+                            mixer.resetVolume(for: app)
                         } label: {
                             Image(systemName: "arrow.counterclockwise")
                                 .font(.system(size: 9.5, weight: .semibold))
@@ -942,8 +1007,8 @@ private struct MixerRow: View {
                         }
                         .buttonStyle(.plain)
                         .help(l10n.s.mixerResetTooltip)
-                        .opacity(isAtUnity ? 0 : 1)
-                        .disabled(isAtUnity)
+                        .opacity(canResetVolume ? 1 : 0)
+                        .disabled(!canResetVolume)
 
                         Button {
                             mixer.toggleMute(app)
@@ -958,6 +1023,12 @@ private struct MixerRow: View {
                         .buttonStyle(.plain)
                     }
 
+                    if app.supportsVolumeOverride {
+                        Label(sharingStrings.sharingWarning, systemImage: "exclamationmark.triangle")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if app.outputDeviceUnavailable {
                         Label(l10n.s.mixerOutputFallback, systemImage: "speaker.badge.exclamationmark")
                             .font(.system(size: 9.5))
@@ -988,6 +1059,13 @@ private struct MixerRow: View {
             Label(isPinned ? arrangementStrings.unpin : arrangementStrings.pin,
                   systemImage: isPinned ? "pin.slash" : "pin")
         }
+        if app.supportsVolumeOverride {
+            Divider()
+            Toggle(sharingStrings.allowVolumeControl, isOn: Binding(
+                get: { !app.isBypassed },
+                set: { mixer.setCallAppVolumeControl($0, for: app) }))
+                .help(sharingStrings.sharingWarning)
+        }
     }
 
     private var volumeBinding: Binding<Double> {
@@ -1005,9 +1083,17 @@ private struct MixerRow: View {
                 Text(outputDeviceTitle(device))
                     .tag(device.uid)
             }
-            if let selected = app.selectedOutputDeviceUID, app.outputDeviceUnavailable {
+            if let selected = app.selectedOutputDeviceUID,
+               MixerRoutingSupport.needsUnavailableOutputRow(selectedUID: selected,
+                                                             isUnavailable: app.outputDeviceUnavailable,
+                                                             listedUIDs: mixer.outputDevices.map(\.uid)) {
                 Text(l10n.s.mixerOutputUnavailable)
                     .tag(selected)
+            }
+            if mixer.outputDevices.contains(where: { MixerRoutingSupport.isAirPlaySentinel($0.uid) }) {
+                Divider()
+                Text(l10n.s.mixerAirPlayChooseSpeaker)
+                    .tag(MixerRoutingSupport.airPlaySpeakerChoiceID)
             }
         }
         .labelsHidden()
@@ -1038,13 +1124,17 @@ struct EditableVolumePercent<Label: View>: View {
     let currentPercent: Int
     let maximumPercent: Int
     let width: CGFloat
+    var height: CGFloat = 18
     let editorID: String
     @Binding var editingID: String?
     let accessibilityLabel: String
+    var valueLabel: String?
+    var inputVolume: Double?
     @ViewBuilder let label: () -> Label
     let onCommit: (Double) -> Void
 
     @State private var draft = ""
+    @State private var initialInputDraft: String?
 
     private var isEditing: Bool { editingID == editorID }
 
@@ -1062,7 +1152,7 @@ struct EditableVolumePercent<Label: View>: View {
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 3)
-            .frame(width: width, height: 18)
+            .frame(width: width, height: height)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(Color(nsColor: .controlBackgroundColor))
@@ -1083,19 +1173,30 @@ struct EditableVolumePercent<Label: View>: View {
             .buttonStyle(.plain)
             .opacity(isEditing ? 0 : 1)
             .allowsHitTesting(!isEditing)
-            .accessibilityLabel("\(accessibilityLabel) \(currentPercent)%")
+            .accessibilityLabel(accessibilityLabel + " " + (valueLabel ?? "\(currentPercent)%"))
             .accessibilityHidden(isEditing)
         }
         .frame(width: width, alignment: .trailing)
     }
 
     private func beginEditing() {
-        draft = String(currentPercent)
+        initialInputDraft = inputVolume.map { volume in
+            let percent = Float(volume) * 100
+            if percent == Float(currentPercent) { return String(currentPercent) }
+            return String(percent).replacingOccurrences(of: ".", with: Locale.current.decimalSeparator ?? ".")
+        }
+        draft = initialInputDraft ?? String(currentPercent)
         editingID = editorID
     }
 
     @discardableResult
     private func commit() -> Bool {
+        // Keep the input's exact gain, including any adjustment made externally
+        // while the field was open, when the user leaves its text untouched.
+        if draft == initialInputDraft {
+            editingID = nil
+            return true
+        }
         guard let volume = MixerRoutingSupport.volumeFraction(
             fromPercentageText: draft,
             maximumPercent: maximumPercent
@@ -1133,6 +1234,7 @@ private struct AutofocusingVolumeTextField: NSViewRepresentable {
     func makeNSView(context: Context) -> MixerPercentNativeTextField {
         let field = MixerPercentNativeTextField()
         field.delegate = context.coordinator
+        context.coordinator.field = field
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
@@ -1171,6 +1273,7 @@ private struct AutofocusingVolumeTextField: NSViewRepresentable {
         private var isActive: Bool
         var onSubmit: () -> Bool
         var onCancel: () -> Void
+        weak var field: MixerPercentNativeTextField?
         private var didFocus = false
         private var isFinishing = false
         private var escapeMonitor: Any?
@@ -1244,7 +1347,13 @@ private struct AutofocusingVolumeTextField: NSViewRepresentable {
         private func startMonitoringEscape() {
             guard escapeMonitor == nil else { return }
             escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, self.isActive, event.keyCode == 53 else { return event }
+                // The monitor sees the whole app; Escape in another window,
+                // such as Settings, stays there.
+                guard let self, self.isActive, event.keyCode == 53,
+                      let window = self.field?.window, event.window === window else { return event }
+                // While an input method is composing, Esc belongs to it and
+                // drops the candidate; the next one cancels the level.
+                if (window.firstResponder as? NSTextView)?.hasMarkedText() == true { return event }
                 self.finish(self.onCancel)
                 return nil
             }
@@ -1270,32 +1379,36 @@ private struct MixerVolumeSlider: View {
     let boostTint: Color
     let isBoosting: Bool
     let accentRevision: Int
+    let glassEnabled: Bool
     let maximum: Double
     let accessibilityLabel: String
+    var valueLabel: String?
 
     private var activeTint: Color { isBoosting ? boostTint : normalTint }
-    private var percentage: Int { Int((value * 100).rounded()) }
+    private var percentage: String { valueLabel ?? "\(MixerRoutingSupport.displayPercent(forVolume: value))%" }
 
     var body: some View {
         Group {
 #if compiler(>=6.2)
-            if #available(macOS 26.0, *), LiquidGlassSupport.isEnabled() {
+            if #available(macOS 26.0, *), glassEnabled {
                 LiquidGlassMixerSlider(value: $value,
                                        tint: activeTint,
                                        isBoosting: isBoosting,
                                        maximum: maximum,
-                                       accessibilityLabel: accessibilityLabel)
+                                       accessibilityLabel: accessibilityLabel,
+                                       valueLabel: percentage)
             } else {
                 nativeSlider
                     .accessibilityLabel(accessibilityLabel)
-                    .accessibilityValue("\(percentage)%")
+                    .accessibilityValue(percentage)
             }
 #else
             nativeSlider
                 .accessibilityLabel(accessibilityLabel)
-                .accessibilityValue("\(percentage)%")
+                .accessibilityValue(percentage)
 #endif
         }
+        .overlay(SliderScrollArea(value: $value, range: 0...maximum))
     }
 
     private var nativeSlider: some View {
@@ -1317,6 +1430,7 @@ private struct LiquidGlassMixerSlider: View {
     let isBoosting: Bool
     let maximum: Double
     let accessibilityLabel: String
+    let valueLabel: String
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1359,7 +1473,7 @@ private struct LiquidGlassMixerSlider: View {
         }
         .frame(height: knobHeight)
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityValue("\(Int((value * 100).rounded()))%")
+        .accessibilityValue(valueLabel)
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment:

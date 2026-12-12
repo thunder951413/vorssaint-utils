@@ -31,7 +31,7 @@ final class QRResultController {
             payload: reading.payload,
             url: reading.url,
             strings: strings,
-            copy: { [weak self] in self?.copy(reading.payload) },
+            copy: { [weak self] in self?.copy(reading) },
             open: { [weak self] in reading.url.map { self?.open($0) } })
         let host = NSHostingController(rootView: content)
         host.view.layoutSubtreeIfNeeded()
@@ -88,11 +88,9 @@ final class QRResultController {
         panel = nil
     }
 
-    private func copy(_ payload: String) {
-        GeneralPasteboardAccess.shared.copyString(payload) { [weak self] succeeded in
-            guard succeeded else { NSSound.beep(); return }
-            self?.close()
-            QuickToolHUD.show(icon: "qrcode", message: L10n.shared.s.ocrQRCopied)
+    private func copy(_ reading: BarcodeDetector.Reading) {
+        ScreenTextService.copyAndConfirm(reading.payload, openURL: reading.url) { [weak self] copied in
+            if copied { self?.close() }
         }
     }
 
@@ -127,7 +125,7 @@ final class QRResultController {
 
 /// A non-activating panel that can still take key focus so its buttons and
 /// selectable text respond without bringing the whole app forward.
-private final class QRResultPanel: NSPanel {
+private final class QRResultPanel: OverlayPanel {
     override var canBecomeKey: Bool { true }
 }
 

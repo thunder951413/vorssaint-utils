@@ -61,8 +61,7 @@ enum CommandBarDirectoryNav {
             if !showDotfiles && name.hasPrefix(".") { return false }
             guard !needle.isEmpty else { return true }
             let foldedName = CommandBarSearch.normalized(name)
-            let pinyin = CommandBarSearch.pinyinKeywords(name)
-            return foldedName.contains(needle) || pinyin.contains(needle)
+            return foldedName.contains(needle) || CommandBarSearch.pinyinKeywords(name).contains(needle)
         }
         .sorted { lhs, rhs in
             lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending

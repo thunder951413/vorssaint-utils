@@ -81,26 +81,22 @@ private final class FanControlOwnership {
 }
 
 private final class FanControlController {
+    private let log = Logger(subsystem: FanControlIdentifiers.helperID, category: "FanControl")
     private let queue = DispatchQueue(label: "com.vorssaint.fan-control.helper")
     private let ownership = FanControlOwnership()
     private var hardware: FanControlHardware?
     private var owner: UUID?
+    private var unregisterSession: UUID?
     private var isCooling = false
     private var isRecovering = false
     private var endsAt: Date?
     private var endsAtUptime: TimeInterval?
     private var lastHeartbeatUptime = ProcessInfo.processInfo.systemUptime
     private var verificationFailures = 0
+    private var sensorSession = SensorFanSession()
     private var temperatureFailures = 0
     private var lastStopReason: FanControlStopReason?
     private var coolingLevel: Int?
-    private var capturedFloorLevel = 0
-    private var controlStartedUptime: TimeInterval?
-    private var smoothedTemperatures: [FanControlTemperatureSource: Double] = [:]
-    private var smoothedBatteryTemperature: Double?
-    private var emergencyConsecutiveTicks = 0
-    private var lastStepChangeUptime: TimeInterval?
-    private var stepDownCandidateSinceUptime: TimeInterval?
     private var activeConfiguration: FanControlConfiguration?
     private var connectionCount = 0
     private var idleGeneration = 0
@@ -123,12 +119,37 @@ private final class FanControlController {
             if self.owner == id, self.isCooling {
                 _ = self.performRestore(reason: .appDisconnected)
             }
+            if self.unregisterSession == id { self.unregisterSession = nil }
             self.scheduleExitIfIdle()
         }
     }
 
     func status(reply: @escaping (Data) -> Void) {
-        queue.async { reply(FanControlIPC.encode(self.statusResponse())) }
+        queue.async {
+            var response = self.statusResponse()
+            response.supportsUnregisterPreparation = true
+            reply(FanControlIPC.encode(response))
+        }
+    }
+
+    func prepareForUnregister(session id: UUID, reply: @escaping (Data) -> Void) {
+        queue.async {
+            guard self.unregisterSession == nil || self.unregisterSession == id,
+                  !self.isCooling, !self.isRecovering, self.ownership.acquire() else {
+                reply(FanControlIPC.encode(.failure(.alreadyControlled)))
+                return
+            }
+            let needsRecovery = self.ownership.markerExists()
+            self.ownership.release()
+            guard !needsRecovery else {
+                reply(FanControlIPC.encode(.failure(.controlFailed)))
+                return
+            }
+            // This daemon cannot accept a new owner until the caller either
+            // unregisters it or closes the connection to release the reservation.
+            self.unregisterSession = id
+            reply(FanControlIPC.encode(.success(.empty)))
+        }
     }
 
     func startLegacySession(_ id: UUID, reply: @escaping (Data) -> Void) {
@@ -173,8 +194,13 @@ private final class FanControlController {
         }
     }
 
-    func restore(reply: @escaping (Data) -> Void) {
+    func restore(session id: UUID? = nil, reply: @escaping (Data) -> Void) {
         queue.async {
+            if let id, !self.isCooling || self.owner != id {
+                let error: FanControlErrorCode = self.isCooling ? .alreadyControlled : .controlFailed
+                reply(FanControlIPC.encode(.failure(error, snapshot: self.currentSnapshot())))
+                return
+            }
             let succeeded = self.performRestore(reason: nil)
             let response = succeeded
                 ? FanControlResponse.success(self.currentSnapshot())
@@ -208,110 +234,63 @@ private final class FanControlController {
                 ? .success(currentSnapshot())
                 : .failure(.controlFailed, snapshot: currentSnapshot())
         }
-        if FanControlPolicy.thermalStateBlocksTakeover(ProcessInfo.processInfo.thermalState) {
-            if isCooling {
-                _ = performRestore(reason: .thermalPressure)
-            } else {
-                lastStopReason = .thermalPressure
-            }
-            return .success(currentSnapshot())
-        }
-        if configuration.mode == .curve {
-            return applyCurve(session: id, configuration: configuration, duration: duration)
-        }
+        guard unregisterSession == nil else { return .failure(.alreadyControlled) }
         if isCooling {
             guard owner == id else {
                 return .failure(.alreadyControlled, snapshot: currentSnapshot())
             }
             return updateActiveConfiguration(configuration, duration: duration)
         }
-        return startSession(session: id,
-                            configuration: configuration,
-                            requestedLevel: configuration.manualLevel,
-                            requireCurveTakeoverGate: false,
-                            duration: duration)
-    }
-
-    private func startSession(session id: UUID,
-                              configuration: FanControlConfiguration,
-                              requestedLevel level: Int,
-                              requireCurveTakeoverGate: Bool,
-                              duration: TimeInterval?) -> FanControlResponse {
         guard ownership.acquire() else { return .failure(.alreadyControlled) }
         if ownership.markerExists() {
-            isRecovering = true
-            startWatchdog()
             _ = performRestore(reason: .recovery)
             return .failure(.controlFailed, snapshot: currentSnapshot())
         }
-        let control = hardware ?? FanControlHardware()
+        let control = FanControlHardware()
         hardware = control
         guard let control else {
             ownership.release()
             return .failure(.unsupportedHardware)
         }
 
-        let fans: [FanControlFanReading]
-        let temperatures: [FanControlTemperatureReading]
         do {
             try control.validateAutomaticControl()
-            let snapshot = try control.readOnlySnapshot()
-            fans = snapshot.fans
-            temperatures = snapshot.temperatures ?? control.readTemperatures()
         } catch FanControlHardwareError.noFans {
             ownership.release()
             return .failure(.noFans)
         } catch FanControlHardwareError.alreadyControlled {
             ownership.release()
             return .failure(.alreadyControlled)
-        } catch FanControlHardwareError.unsupported {
-            ownership.release()
-            return .failure(.unsupportedHardware)
         } catch {
             ownership.release()
-            return .failure(.controlFailed, snapshot: currentSnapshot())
+            return .failure(.unsupportedHardware)
         }
-
-        if requireCurveTakeoverGate {
-            // Manual mode switches the system's own controller off. Only take
-            // over when the curve asks for clearly more than the system already
-            // runs on every fan; otherwise the system stays in charge.
-            guard FanControlPolicy.shouldTakeOver(level: level, fans: fans) else {
-                ownership.release()
-                return .success(currentSnapshot())
-            }
-        }
-
-        let floor = FanControlPolicy.floorCoolingLevel(fans: fans)
-        let battery = control.readBatteryTemperature()
-        let safetyFloor = FanControlPolicy.safetyCoolingLevel(
-            temperatures: temperatures,
-            batteryTemperature: battery,
-            thermalState: ProcessInfo.processInfo.thermalState
-        )
-        let applied = FanControlPolicy.appliedCoolingLevel(
-            level, floorLevel: max(floor, safetyFloor)
-        )
-
         guard ownership.createMarker() else {
             ownership.release()
-            return .failure(.controlFailed)
+            return .failure(.controlFailed, retryableApply: true)
         }
 
         do {
-            _ = try control.startCooling(level: applied)
+            sensorSession = SensorFanSession(started: ProcessInfo.processInfo.systemUptime)
+            guard let level = requestedLevel(for: configuration, hardware: control) else {
+                finishFailedStart(mayHaveChangedHardware: false)
+                return .failure(.controlFailed, retryableApply: true)
+            }
+            if configuration.mode == .curve && configuration.curves.isEmpty {
+                let fans = try control.readOnlySnapshot().fans
+                guard FanControlPolicy.shouldTakeOver(level: level, fans: fans) else {
+                    finishFailedStart(mayHaveChangedHardware: false)
+                    return .failure(.controlFailed, retryableApply: true)
+                }
+                sensorSession.floor = FanControlPolicy.floorCoolingLevel(fans: fans)
+            }
+            _ = try control.startCooling(level: level)
             owner = id
             isCooling = true
-            coolingLevel = applied
-            capturedFloorLevel = floor
+            coolingLevel = level
             activeConfiguration = configuration
             isRecovering = false
             let uptime = ProcessInfo.processInfo.systemUptime
-            controlStartedUptime = uptime
-            lastStepChangeUptime = uptime
-            stepDownCandidateSinceUptime = nil
-            emergencyConsecutiveTicks = 0
-            seedSmoothing(temperatures: temperatures, battery: battery, overwrite: true)
             endsAt = duration.map { Date().addingTimeInterval($0) }
             endsAtUptime = duration.map { uptime + $0 }
             lastHeartbeatUptime = uptime
@@ -319,8 +298,8 @@ private final class FanControlController {
             temperatureFailures = 0
             lastStopReason = nil
             startWatchdog()
-            log.notice("Cooling session started at \(applied, privacy: .public)% (floor \(floor, privacy: .public)%, safety \(safetyFloor, privacy: .public)%)")
-            return .success(currentSnapshot())
+            log.notice("Cooling session started")
+            return .success(currentSnapshot(), supportsOwnedRestore: true)
         } catch FanControlHardwareError.noFans {
             finishFailedStart(mayHaveChangedHardware: false)
             return .failure(.noFans)
@@ -332,143 +311,50 @@ private final class FanControlController {
             return .failure(.unsupportedHardware)
         } catch {
             finishFailedStart(mayHaveChangedHardware: true)
-            return .failure(.controlFailed, snapshot: currentSnapshot())
+            return .failure(.controlFailed, snapshot: currentSnapshot(),
+                            localStopReason: isRecovering ? .recovery : nil, retryableApply: !isRecovering)
         }
     }
 
-    private func updateActiveConfiguration(
-        _ configuration: FanControlConfiguration,
-        duration: TimeInterval?,
-        rawTemperatures: [FanControlTemperatureReading]? = nil,
-        rawBattery: Double? = nil
-    ) -> FanControlResponse {
+    private func updateActiveConfiguration(_ configuration: FanControlConfiguration,
+                                           duration: TimeInterval?) -> FanControlResponse {
         if hardware == nil { hardware = FanControlHardware() }
-        guard let hardware else {
+        sensorSession.smoothed = nil
+        guard let hardware,
+              let level = requestedLevel(for: configuration, hardware: hardware) else {
             return .failure(.controlFailed, snapshot: currentSnapshot())
         }
-        let temperatures = rawTemperatures ?? hardware.readTemperatures()
-        let battery = rawBattery ?? hardware.readBatteryTemperature()
-        guard let requested = requestedLevel(for: configuration,
-                                             temperatures: temperatures,
-                                             previousLevel: coolingLevel) else {
-            return .failure(.controlFailed, snapshot: currentSnapshot())
-        }
-        let safetyFloor = FanControlPolicy.safetyCoolingLevel(
-            temperatures: temperatures,
-            batteryTemperature: battery,
-            thermalState: ProcessInfo.processInfo.thermalState
-        )
-        let applied = FanControlPolicy.appliedCoolingLevel(
-            requested, floorLevel: max(capturedFloorLevel, safetyFloor)
-        )
         do {
-            if applied == coolingLevel {
-                guard hardware.coolingIsIntact() else {
-                    throw FanControlHardwareError.operationFailed
-                }
-            } else {
-                _ = try hardware.updateCooling(level: applied)
-            }
+            _ = try hardware.updateCooling(level: level)
             activeConfiguration = configuration
-            coolingLevel = applied
+            coolingLevel = level
             let uptime = ProcessInfo.processInfo.systemUptime
-            if controlStartedUptime == nil { controlStartedUptime = uptime }
-            lastStepChangeUptime = uptime
-            stepDownCandidateSinceUptime = nil
-            seedSmoothing(temperatures: temperatures, battery: battery, overwrite: false)
             endsAt = duration.map { Date().addingTimeInterval($0) }
             endsAtUptime = duration.map { uptime + $0 }
             lastHeartbeatUptime = uptime
             verificationFailures = 0
             temperatureFailures = 0
             lastStopReason = nil
-            return .success(currentSnapshot())
+            return .success(currentSnapshot(), supportsOwnedRestore: true)
         } catch {
             _ = performRestore(reason: .hardwareChanged)
-            return .failure(.controlFailed, snapshot: currentSnapshot())
-        }
-    }
-
-    private func applyCurve(session id: UUID,
-                            configuration: FanControlConfiguration,
-                            duration: TimeInterval?) -> FanControlResponse {
-        if hardware == nil { hardware = FanControlHardware() }
-        guard let hardware else { return .failure(.unsupportedHardware) }
-        let temperatures = hardware.readTemperatures()
-        let demand = FanControlPolicy.curveDemand(
-            sensor: configuration.sensor,
-            threshold: configuration.threshold,
-            accelerationFactor: configuration.accelerationFactor,
-            temperatures: temperatures,
-            previousLevel: isCooling ? coolingLevel : nil
-        )
-        switch demand {
-        case .belowThreshold:
-            if isCooling {
-                return performRestore(reason: nil)
-                    ? .success(currentSnapshot())
-                    : .failure(.controlFailed, snapshot: currentSnapshot())
-            }
-            return .success(currentSnapshot())
-        case .unavailable:
-            return .failure(.controlFailed, snapshot: currentSnapshot())
-        case .cooling(let level):
-            if isCooling {
-                guard owner == id else {
-                    return .failure(.alreadyControlled, snapshot: currentSnapshot())
-                }
-                return updateActiveConfiguration(configuration,
-                                                 duration: duration,
-                                                 rawTemperatures: temperatures)
-            }
-            return startSession(session: id,
-                                configuration: configuration,
-                                requestedLevel: level,
-                                requireCurveTakeoverGate: true,
-                                duration: duration)
+            return .failure(.controlFailed, snapshot: currentSnapshot(), localStopReason: .hardwareChanged)
         }
     }
 
     private func requestedLevel(for configuration: FanControlConfiguration,
-                                temperatures: [FanControlTemperatureReading],
+                                hardware: FanControlHardware,
                                 previousLevel: Int? = nil) -> Int? {
-        switch configuration.mode {
-        case .system:
-            return nil
-        case .manual:
-            return configuration.manualLevel
-        case .curve:
-            switch FanControlPolicy.curveDemand(
-                sensor: configuration.sensor,
-                threshold: configuration.threshold,
-                accelerationFactor: configuration.accelerationFactor,
-                temperatures: temperatures,
-                previousLevel: previousLevel
-            ) {
-            case .cooling(let level):
-                return level
-            case .belowThreshold, .unavailable:
-                return nil
-            }
-        }
-    }
-
-    private func seedSmoothing(temperatures: [FanControlTemperatureReading],
-                               battery: Double?,
-                               overwrite: Bool) {
-        if overwrite { smoothedTemperatures.removeAll() }
-        for reading in temperatures where FanControlPolicy.validTemperature(reading.celsius) {
-            if overwrite || smoothedTemperatures[reading.source] == nil {
-                smoothedTemperatures[reading.source] = reading.celsius
-            }
-        }
-        if overwrite || smoothedBatteryTemperature == nil {
-            smoothedBatteryTemperature = battery
-        }
+        guard configuration.mode != .system else { return nil }
+        return sensorSession.level(configuration, sample: hardware.readTemperatures(),
+                                   battery: hardware.readBatteryTemperature(),
+                                   thermal: ProcessInfo.processInfo.thermalState,
+                                   now: ProcessInfo.processInfo.systemUptime, current: previousLevel)
     }
 
     private func finishFailedStart(mayHaveChangedHardware: Bool) {
         if mayHaveChangedHardware, hardware?.restoreAutomatic() != true {
+            lastStopReason = .recovery
             isRecovering = true
             startWatchdog()
             return
@@ -489,49 +375,29 @@ private final class FanControlController {
             ownership.release()
             return true
         }
+        // Retrying the restore must preserve the reason the session ended.
+        if !isRecovering { lastStopReason = reason }
         if hardware == nil { hardware = FanControlHardware() }
-        guard hardware?.restoreAutomatic() == true,
-              ownership.removeMarker() else {
-            isRecovering = true
-            isCooling = false
-            owner = nil
-            coolingLevel = nil
-            activeConfiguration = nil
-            controlStartedUptime = nil
-            smoothedTemperatures.removeAll()
-            smoothedBatteryTemperature = nil
-            emergencyConsecutiveTicks = 0
-            lastStepChangeUptime = nil
-            stepDownCandidateSinceUptime = nil
-            endsAt = nil
-            endsAtUptime = nil
-            verificationFailures = 0
-            temperatureFailures = 0
-            startWatchdog()
-            log.error("Automatic fan recovery will retry")
-            return false
-        }
-
+        let restored = hardware?.restoreAutomatic() == true && ownership.removeMarker()
+        isRecovering = !restored
         isCooling = false
-        isRecovering = false
         owner = nil
         coolingLevel = nil
-        capturedFloorLevel = 0
-        controlStartedUptime = nil
-        smoothedTemperatures.removeAll()
-        smoothedBatteryTemperature = nil
-        emergencyConsecutiveTicks = 0
-        lastStepChangeUptime = nil
-        stepDownCandidateSinceUptime = nil
         activeConfiguration = nil
         endsAt = nil
         endsAtUptime = nil
         verificationFailures = 0
         temperatureFailures = 0
-        lastStopReason = reason
+        guard restored else {
+            startWatchdog()
+            log.error("Automatic fan recovery will retry: \(self.lastStopReason?.rawValue ?? "requested", privacy: .public)")
+            return false
+        }
         ownership.release()
         stopWatchdogIfIdle()
-        log.notice("Automatic fan control restored")
+        // The reason is the only trace of why a session ended; the app's card
+        // folds most of them into one generic message.
+        log.notice("Automatic fan control restored: \(self.lastStopReason?.rawValue ?? "requested", privacy: .public)")
         return true
     }
 
@@ -545,7 +411,6 @@ private final class FanControlController {
             scheduleExitIfIdle()
             return
         }
-        isRecovering = true
         hardware = FanControlHardware()
         if performRestore(reason: .recovery) {
             scheduleExitIfIdle()
@@ -574,130 +439,64 @@ private final class FanControlController {
             stopWatchdogIfIdle()
             return
         }
-        let thermalState = ProcessInfo.processInfo.thermalState
-        if FanControlPolicy.thermalStateBlocksTakeover(thermalState) {
-            _ = performRestore(reason: .thermalPressure)
+        var level = coolingLevel
+        if let configuration = activeConfiguration {
+            if let hardware, let requested = requestedLevel(for: configuration, hardware: hardware,
+                                                           previousLevel: coolingLevel) {
+                temperatureFailures = 0
+                if sensorSession.release {
+                    _ = performRestore(reason: nil)
+                    return
+                }
+                level = requested
+            } else {
+                temperatureFailures += 1
+            }
+        }
+        // Check the previous targets even when the curve is changing level.
+        // A successful write cannot prove that firmware will leave them in place.
+        let controlIntact = level != nil && hardware?.coolingIsIntact() == true
+        if !controlIntact { verificationFailures += 1 }
+        if let reason = watchdogStopReason() {
+            _ = performRestore(reason: reason)
             return
         }
-        var controlIntact = false
-        if let configuration = activeConfiguration, let hardware {
-            let now = ProcessInfo.processInfo.systemUptime
-            let rawTemperatures = hardware.readTemperatures()
-            let rawBattery = hardware.readBatteryTemperature()
-            var smoothedReadings: [FanControlTemperatureReading] = []
-            for reading in rawTemperatures where FanControlPolicy.validTemperature(reading.celsius) {
-                let updated = FanControlPolicy.smoothedTemperature(
-                    previous: smoothedTemperatures[reading.source],
-                    sample: reading.celsius
-                )
-                smoothedTemperatures[reading.source] = updated
-                smoothedReadings.append(.init(source: reading.source, celsius: updated))
-            }
-            if let rawBattery, FanControlPolicy.validTemperature(rawBattery) {
-                smoothedBatteryTemperature = FanControlPolicy.smoothedTemperature(
-                    previous: smoothedBatteryTemperature,
-                    sample: rawBattery
-                )
+        // With a missing sensor, only the already-verified targets may stay in place.
+        // If firmware has taken any fan back, release all fans without a manual write.
+        if temperatureFailures > 0 {
+            if controlIntact {
+                verificationFailures = 0
             } else {
-                smoothedBatteryTemperature = nil
+                _ = performRestore(reason: .temperatureUnavailable)
             }
-
-            let rawEmergency = Self.isRawEmergency(configuration: configuration,
-                                                   temperatures: rawTemperatures,
-                                                   battery: rawBattery)
-            emergencyConsecutiveTicks = rawEmergency ? emergencyConsecutiveTicks + 1 : 0
-            let isAcuteEmergency = emergencyConsecutiveTicks >= FanControlPolicy.emergencyConfirmationTicks
-
-            let safetyFloor = FanControlPolicy.safetyCoolingLevel(
-                temperatures: isAcuteEmergency ? rawTemperatures : smoothedReadings,
-                batteryTemperature: isAcuteEmergency ? rawBattery : smoothedBatteryTemperature,
-                thermalState: thermalState
-            )
-            let effectiveFloor = max(capturedFloorLevel, safetyFloor)
-
-            let desiredLevel: Int?
-            switch configuration.mode {
-            case .system:
-                _ = performRestore(reason: nil)
-                return
-            case .manual:
-                temperatureFailures = 0
-                desiredLevel = FanControlPolicy.appliedCoolingLevel(
-                    configuration.manualLevel, floorLevel: effectiveFloor
-                )
-            case .curve:
-                let holdElapsed = FanControlPolicy.curveHoldElapsed(
-                    startedAt: controlStartedUptime, now: now
-                )
-                let evalTemperatures = isAcuteEmergency ? rawTemperatures : smoothedReadings
-                switch FanControlPolicy.curveDemand(
-                    sensor: configuration.sensor,
-                    threshold: configuration.threshold,
-                    accelerationFactor: configuration.accelerationFactor,
-                    temperatures: evalTemperatures,
-                    previousLevel: coolingLevel
-                ) {
-                case .cooling(let level):
-                    temperatureFailures = 0
-                    if holdElapsed,
-                       FanControlPolicy.shouldHandBack(requestedLevel: level,
-                                                       floorLevel: capturedFloorLevel) {
-                        _ = performRestore(reason: nil)
-                        return
-                    }
-                    desiredLevel = FanControlPolicy.appliedCoolingLevel(
-                        level, floorLevel: effectiveFloor
-                    )
-                case .belowThreshold:
-                    temperatureFailures = 0
-                    if holdElapsed {
-                        _ = performRestore(reason: nil)
-                        return
-                    }
-                    // Too soon after taking over: settle at the effective floor
-                    // instead of flapping between curve and system control.
-                    desiredLevel = FanControlPolicy.appliedCoolingLevel(
-                        FanControlPolicy.minimumCoolingLevel, floorLevel: effectiveFloor
-                    )
-                case .unavailable:
-                    temperatureFailures += 1
-                    desiredLevel = nil
-                }
-            }
-
-            if let desiredLevel, let current = coolingLevel {
-                let transition = FanControlPolicy.nextCoolingLevel(
-                    current: current,
-                    desired: desiredLevel,
-                    now: now,
-                    lastChangeAt: lastStepChangeUptime,
-                    stepDownCandidateSince: stepDownCandidateSinceUptime,
-                    urgent: isAcuteEmergency
-                )
-                stepDownCandidateSinceUptime = transition.stepDownCandidateSince
-                if transition.level == current {
-                    controlIntact = hardware.coolingIsIntact()
-                } else {
-                    do {
-                        _ = try hardware.updateCooling(level: transition.level)
-                        coolingLevel = transition.level
-                        lastStepChangeUptime = now
-                        controlIntact = true
-                    } catch {
-                        controlIntact = false
-                    }
-                }
-            } else {
-                controlIntact = hardware.coolingIsIntact()
-            }
-        } else {
-            controlIntact = hardware?.coolingIsIntact() == true
+            return
         }
-        if controlIntact {
+        guard let hardware, let level else { return }
+        if controlIntact && level == coolingLevel {
             verificationFailures = 0
-        } else {
-            verificationFailures += 1
+            return
         }
+        do {
+            try hardware.holdCooling(level: level)
+            coolingLevel = level
+            if controlIntact {
+                verificationFailures = 0
+            } else {
+                log.info("Manual fan control reasserted")
+            }
+        } catch FanControlHardwareError.unsafeControlState {
+            log.error("Fan control write left the manual targets unverified")
+            _ = performRestore(reason: .hardwareChanged)
+            return
+        } catch {
+            if controlIntact { verificationFailures += 1 }
+            log.error("Fan control write failed (\(self.verificationFailures, privacy: .public) of \(FanControlPolicy.verificationFailureLimit, privacy: .public))")
+        }
+        // SMC retries can take time. Recheck deadlines and thermal pressure.
+        if let reason = watchdogStopReason() { _ = performRestore(reason: reason) }
+    }
+
+    private func watchdogStopReason() -> FanControlStopReason? {
         let nowUptime = ProcessInfo.processInfo.systemUptime
         let deadlineNow: Date
         if let endsAt, let endsAtUptime, nowUptime >= endsAtUptime {
@@ -705,32 +504,14 @@ private final class FanControlController {
         } else {
             deadlineNow = Date()
         }
-        let reason = FanControlPolicy.restoreReason(
+        return FanControlPolicy.restoreReason(
             now: deadlineNow,
             endsAt: endsAt,
             heartbeatAge: max(0, nowUptime - lastHeartbeatUptime),
             verificationFailures: verificationFailures,
             temperatureFailures: temperatureFailures,
-            thermalState: thermalState
+            thermalState: ProcessInfo.processInfo.thermalState
         )
-        if let reason { _ = performRestore(reason: reason) }
-    }
-
-    private static func isRawEmergency(configuration: FanControlConfiguration,
-                                       temperatures: [FanControlTemperatureReading],
-                                       battery: Double?) -> Bool {
-        if configuration.mode == .curve,
-           let selected = temperatures.first(where: { $0.source == configuration.sensor })?.celsius,
-           selected >= Double(FanControlPolicy.emergencyTemperature) {
-            return true
-        }
-        if temperatures.contains(where: { $0.celsius >= FanControlPolicy.safetyEmergencyTemperature }) {
-            return true
-        }
-        if let battery, battery >= FanControlPolicy.safetyBatteryFull {
-            return true
-        }
-        return false
     }
 
     private func stopWatchdogIfIdle() {
@@ -747,8 +528,6 @@ private final class FanControlController {
 
         guard ownership.acquire() else { return .failure(.alreadyControlled) }
         if ownership.markerExists() {
-            isRecovering = true
-            startWatchdog()
             _ = performRestore(reason: .recovery)
             return isRecovering ? .failure(.controlFailed, snapshot: currentSnapshot())
                                 : .success(currentSnapshot())
@@ -771,7 +550,7 @@ private final class FanControlController {
         } catch FanControlHardwareError.unsupported {
             return .failure(.unsupportedHardware)
         } catch {
-            return .failure(.controlFailed, snapshot: currentSnapshot())
+            return .failure(.controlFailed)
         }
     }
 
@@ -826,6 +605,14 @@ private final class FanControlSession: NSObject, FanControlXPCProtocol {
     func restoreAutomatic(withReply reply: @escaping (Data) -> Void) {
         controller.restore(reply: reply)
     }
+
+    func restoreOwnedControl(withReply reply: @escaping (Data) -> Void) {
+        controller.restore(session: id, reply: reply)
+    }
+
+    func prepareForUnregister(withReply reply: @escaping (Data) -> Void) {
+        controller.prepareForUnregister(session: id, reply: reply)
+    }
 }
 
 private final class FanControlListenerDelegate: NSObject, NSXPCListenerDelegate {
@@ -853,14 +640,14 @@ private func runSelfTest() -> Bool {
     guard FanControlIdentifiers.helperID.hasSuffix(".fan-control"),
           FanControlPolicy.coolingDuration == 900,
           FanControlPolicy.validCoolingLevel(FanControlPolicy.defaultCoolingLevel),
-          FanControlPolicy.validConfiguration(.curve()),
+          FanControlPolicy.validConfiguration(.curve([FanControlConfiguration.defaultCurve])),
           let encoded = SMCValueCodec.encode(4_800, type: "flt ", size: 4),
           SMCValueCodec.decode(encoded, type: "flt ") == 4_800 else { return false }
     print("fan-control-helper: ok")
     return true
 }
 
-if CommandLine.arguments.contains("--selftest") {
+if ProcessInfo.processInfo.arguments.contains("--selftest") {
     exit(runSelfTest() ? EXIT_SUCCESS : EXIT_FAILURE)
 }
 

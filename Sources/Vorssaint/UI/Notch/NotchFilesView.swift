@@ -17,11 +17,30 @@ struct NotchFilesView: View {
     @State private var supportedTools: [MediaTool] = []
     @State private var showingActions = false
     @State private var outputPanel: NSSavePanel?
+    @Environment(\.notchSettingsPreview) private var preview
     private var text: NotchFilesStrings { FeatureStrings.notchFiles(l10n.language) }
+
+    /// Dragging media over the island asks where it goes.
+    private var choosesDropDestination: Bool {
+        service.choosingFileDropDestination && AppFeature.mediaTools.isAvailable
+    }
+
+    private var presentedMediaSession: NotchMediaSession? {
+        archives.mediaPresented && AppFeature.mediaTools.isAvailable ? archives.mediaSession : nil
+    }
+
+    private var showsTiles: Bool {
+        !choosesDropDestination && presentedMediaSession == nil && !shelf.items.isEmpty
+    }
+
+    /// An archive's outcome, below whatever the shelf shows.
+    private var showsArchiveStatus: Bool {
+        !service.choosingFileDropDestination && !archives.mediaPresented && AppFeature.mediaTools.isAvailable
+    }
 
     var body: some View {
         VStack(spacing: NotchLayout.rowSpacing) {
-            if service.choosingFileDropDestination, AppFeature.mediaTools.isAvailable {
+            if choosesDropDestination {
                 HStack(spacing: NotchFileToolsSupport.dropSpacing) {
                     dropDestination(FeatureStrings.notch(l10n.language).files, symbol: "tray.and.arrow.down",
                                     selected: !service.targetsMediaDrop)
@@ -29,11 +48,11 @@ struct NotchFilesView: View {
                                     available: archives.canAcceptMediaDrop)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let session = archives.mediaSession, archives.mediaPresented, AppFeature.mediaTools.isAvailable {
+            } else if let session = presentedMediaSession {
                 MediaWorkspaceView(compact: true, onClose: archives.closeMedia,
                                    media: media, initialInputs: session.inputs,
                                    initialTool: session.tool, preservesServiceState: true,
-                                   workspace: archives.mediaSelection,
+                                   acceptsDirectDrops: false, workspace: archives.mediaSelection,
                                    onContentHeightChange: { mediaHeightChanged($0, id: session.id) },
                                    onToolChange: { service.refreshPresentation(transitionContent: .replace) })
                     .id(session.id)
@@ -47,42 +66,13 @@ struct NotchFilesView: View {
                                contentRevision: shelf.contentRevision,
                                selection: shelf.selection,
                                expandedBatches: shelf.expandedBatches,
+                               pinnedIDs: shelf.pinnedIDs,
                                revealID: shelf.revealTargetID,
                                revealSerial: shelf.addSerial,
                                sideways: true)
                     .frame(maxHeight: .infinity)
-                HStack {
-                    Text(shelf.selection.isEmpty ? l10n.s.shelfHint
-                         : String(format: l10n.s.shelfSelectedFormat, shelf.selection.count))
-                        .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
-                    Spacer()
-                    if AppFeature.mediaTools.isAvailable {
-                        NotchIconButton(symbol: "wand.and.stars", title: l10n.s.mediaName) {
-                            actionInputs = shelf.fileURLsForActions()
-                            supportedTools = MediaTool.allCases.filter { NotchFileToolsSupport.accepts(actionInputs, for: $0) }
-                            showingActions = !actionInputs.isEmpty
-                        }
-                        .disabled(!shelf.hasFilesForActions || !archives.canAcceptMediaDrop)
-                        .popover(isPresented: $showingActions) { fileActions.padding(14).frame(width: 270) }
-                    }
-                    NotchIconButton(symbol: "square.and.arrow.up", title: l10n.s.shelfActionShare) {
-                        shareAnchor.present(shelf.fileURLsForActions())
-                    }
-                    .background(ShelfSharePickerAnchor(anchor: shareAnchor))
-                    .disabled(!shelf.hasFilesForActions)
-                    // The shelf's trash takes the selection first, the whole
-                    // shelf only when nothing is selected.
-                    if shelf.selection.isEmpty {
-                        clearMenu
-                    } else {
-                        NotchIconButton(symbol: "trash.fill", title: l10n.s.shelfRemoveSelected) {
-                            shelf.removeItems(Array(shelf.selection))
-                        }
-                        .disabled(archives.isRunning)
-                    }
-                }
             }
-            if !service.choosingFileDropDestination, !archives.mediaPresented, AppFeature.mediaTools.isAvailable {
+            if showsArchiveStatus {
                 archiveStatus
                 if archives.mediaSession != nil {
                     Button(action: archives.showMedia) {
@@ -92,6 +82,17 @@ struct NotchFilesView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The shelf's hint and its actions sit in the island's top row, so the
+        // tiles take the whole page; a running archive shows its progress there.
+        .notchBand(leading: {
+            if showsArchiveStatus, archives.isRunning {
+                archiveProgress
+            } else if showsTiles {
+                shelfHint
+            }
+        }, trailing: {
+            if showsTiles { shelfActions }
+        })
         .onChange(of: archives.mediaSession?.id) {
             service.refreshPresentation()
         }
@@ -100,7 +101,8 @@ struct NotchFilesView: View {
         .onDisappear {
             outputPanel?.cancel(nil)
             outputPanel = nil
-            service.keepFileInteractionOpen(false)
+            // Only the island's own page holds the island open.
+            if !preview { service.keepFileInteractionOpen(false) }
         }
         .onChange(of: features.revision) {
             if !AppFeature.mediaTools.isAvailable {
@@ -180,16 +182,78 @@ struct NotchFilesView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// Two lines of quiet guidance, or how many tiles are selected.
+    @ViewBuilder private var shelfHint: some View {
+        if shelf.selection.isEmpty {
+            Text(l10n.s.shelfHint)
+                .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
+                .help(l10n.s.shelfHint)
+        } else {
+            Text(String(format: l10n.s.shelfSelectedFormat, shelf.selection.count))
+                .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+        }
+    }
+
+    private var shelfActions: some View {
+        HStack(spacing: 6) {
+            if AppFeature.mediaTools.isAvailable {
+                NotchIconButton(symbol: "wand.and.stars", title: l10n.s.mediaName) {
+                    // Resolution touches the disk; ask the shelf for it off
+                    // the main thread and ignore a second click meanwhile.
+                    guard let origin = shareAnchor.origin else { return }
+                    shelf.resolveActionFiles(.mediaTools, from: origin) { urls in
+                        guard AppFeature.mediaTools.isAvailable, archives.canAcceptMediaDrop else { return }
+                        actionInputs = urls
+                        supportedTools = MediaTool.allCases.filter { $0.acceptsInputs(urls) }
+                        showingActions = !urls.isEmpty
+                    }
+                }
+                .disabled(!shelf.hasFilesForActions || !archives.canAcceptMediaDrop)
+                .popover(isPresented: $showingActions) { fileActions.padding(14).frame(width: 270) }
+            }
+            NotchIconButton(symbol: "square.and.arrow.up", title: l10n.s.shelfActionShare) {
+                guard let origin = shareAnchor.origin else { return }
+                shelf.resolveActionFiles(.shareSheet, from: origin) { urls in
+                    guard !urls.isEmpty else { return }
+                    shareAnchor.present(urls)
+                }
+            }
+            .background(ShelfSharePickerAnchor(anchor: shareAnchor))
+            .disabled(!shelf.hasFilesForActions)
+            // The shelf's trash takes the selection first, the whole
+            // shelf only when nothing is selected.
+            if shelf.selection.isEmpty {
+                clearMenu
+            } else {
+                NotchIconButton(symbol: "trash.fill", title: l10n.s.shelfRemoveSelected) {
+                    shelf.removeItems(Array(shelf.selection))
+                }
+                .disabled(archives.isRunning)
+            }
+        }
+    }
+
+    /// The count alone where the whole status would be cut beside the camera.
+    private var archiveProgress: some View {
+        let count = "\(archives.completed)/\(archives.total)"
+        return HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            ViewThatFits(in: .horizontal) {
+                Text("\(text.archive) · \(count)")
+                Text(count)
+            }
+            .font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+            NotchIconButton(symbol: "xmark", title: l10n.s.uninstallerCancel, action: archives.cancel)
+                .disabled(archives.wasCancelled)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(text.archive) · \(count)")
+    }
+
+    /// How the last archive ended; its progress shows in the island's top row.
     @ViewBuilder private var archiveStatus: some View {
         if archives.isRunning {
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text("\(text.archive) · \(archives.completed)/\(archives.total)")
-                    .font(.caption).monospacedDigit()
-                Spacer()
-                Button(l10n.s.uninstallerCancel, action: archives.cancel)
-                    .controlSize(.small).disabled(archives.wasCancelled)
-            }
+            EmptyView()
         } else if let failure = archives.failure {
             Text(failure).font(.caption).foregroundStyle(.orange).lineLimit(3)
         } else if !archives.outputURLs.isEmpty {
@@ -235,8 +299,7 @@ struct NotchFilesView: View {
         panel.directoryURL = inputs[0].deletingLastPathComponent()
         panel.message = text.archiveHint
         outputPanel = panel
-        NSApp.activate(ignoringOtherApps: true)
-        panel.begin { response in
+        let completed: (NSApplication.ModalResponse) -> Void = { response in
             outputPanel = nil
             guard response == .OK, let destination = panel.url,
                   AppFeature.mediaTools.isAvailable, AppFeature.shelf.isAvailable,
@@ -244,6 +307,25 @@ struct NotchFilesView: View {
             archives.archive(inputs, destination: destination, directory: multiple)
             service.open(.files)
         }
+        guard let island = service.presentationWindow, island.isVisible else {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin(completionHandler: completed)
+            return
+        }
+        // The island floats above ordinary windows, and a sheet would move and
+        // reskin it. The panel opens on its own just above it instead, and the
+        // pending outputPanel keeps the island open meanwhile.
+        panel.level = NSWindow.Level(rawValue: island.level.rawValue + 1)
+        // Like the island's other dialogs, it stays up while another app is active.
+        panel.hidesOnDeactivate = false
+        panel.begin { response in
+            completed(response)
+            // Dismissal restores the previous key window after this callback.
+            DispatchQueue.main.async { if service.expanded { island.makeKey() } }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        // Activation alone can leave the nonactivating island holding focus.
+        panel.makeKeyAndOrderFront(nil)
     }
 
 }

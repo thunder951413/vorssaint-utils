@@ -84,7 +84,10 @@ struct CleanerView: View {
     @AppStorage(DefaultsKey.cleanerScheduleWeekday) private var scheduleWeekday = 2
     @AppStorage(DefaultsKey.cleanerLastAutoRun) private var lastAutoRun = 0.0
     @AppStorage(DefaultsKey.cleanerLastAutoFreed) private var lastAutoFreed = 0
+    @AppStorage(DefaultsKey.cleanerLastAutoFailed) private var lastAutoFailed = 0
     @AppStorage(DefaultsKey.cleanerScheduleNotify) private var scheduleNotify = true
+    @AppStorage(DefaultsKey.cleanerScreenshotAgeDays)
+    private var screenshotAgeDays = CleanerPolicy.defaultScreenshotAgeDays
     @ObservedObject private var scheduler = CleanerScheduler.shared
     @ObservedObject private var whatsAppScheduler = WhatsAppDownloadScheduler.shared
     @AppStorage(DefaultsKey.whatsAppDownloadsEnabled) private var whatsAppEnabled = false
@@ -97,12 +100,20 @@ struct CleanerView: View {
     /// The panel hosted card starts folded; the Settings page shows it open.
     @State private var scheduleExpanded = false
     @State private var whatsAppExpanded = false
+    /// The groups open in the results, and how many pages of rows past the
+    /// first each one was asked for. A new scan starts folded again.
+    @State private var expandedGroups: Set<DisplayGroup> = []
+    @State private var extraRowPages: [DisplayGroup: Int] = [:]
     /// Tightens paddings for the panel and launcher.
     var compact = false
 
     var body: some View {
         content
             .frame(maxWidth: .infinity)
+            .onChange(of: cleaner.phase) { _, _ in
+                expandedGroups = []
+                extraRowPages = [:]
+            }
     }
 
     @ViewBuilder
@@ -164,14 +175,14 @@ struct CleanerView: View {
     /// judgment calls under optional, unchecked and collapsed.
     private enum DisplayGroup: Int, CaseIterable, Identifiable {
         case loginItems, safeCaches, logs, developer
-        case leftovers, otherCaches, deviceBackups, trash
+        case leftovers, otherCaches, deviceBackups, screenshots, trash
 
         var id: Int { rawValue }
 
         var isSafe: Bool {
             switch self {
             case .loginItems, .safeCaches, .logs, .developer: return true
-            case .leftovers, .otherCaches, .deviceBackups, .trash: return false
+            case .leftovers, .otherCaches, .deviceBackups, .screenshots, .trash: return false
             }
         }
 
@@ -183,6 +194,7 @@ struct CleanerView: View {
             case .developer: return [.developer]
             case .leftovers: return [.leftovers]
             case .deviceBackups: return [.deviceBackups]
+            case .screenshots: return [.screenshots]
             case .trash: return [.trash]
             }
         }
@@ -196,6 +208,7 @@ struct CleanerView: View {
             case .leftovers: return "puzzlepiece"
             case .otherCaches: return "internaldrive"
             case .deviceBackups: return "iphone"
+            case .screenshots: return "camera.viewfinder"
             case .trash: return "trash"
             }
         }
@@ -218,6 +231,7 @@ struct CleanerView: View {
         case .leftovers: return l10n.s.cleanerCatLeftovers
         case .otherCaches: return l10n.s.cleanerCatOtherCaches
         case .deviceBackups: return l10n.s.cleanerCatDeviceBackups
+        case .screenshots: return l10n.s.cleanerCatScreenshots
         case .trash: return l10n.s.cleanerCatTrash
         }
     }
@@ -231,6 +245,9 @@ struct CleanerView: View {
         case .leftovers: return l10n.s.cleanerLeftoversCaption
         case .otherCaches: return l10n.s.cleanerOtherCachesCaption
         case .deviceBackups: return l10n.s.cleanerDeviceBackupsCaption
+        case .screenshots:
+            return String(format: l10n.s.cleanerScreenshotsCaptionFormat,
+                          CleanerPolicy.sanitizedScreenshotAgeDays(screenshotAgeDays))
         case .trash: return l10n.s.cleanerTrashNote
         }
     }
@@ -249,10 +266,11 @@ struct CleanerView: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 380)
-            Button(l10n.s.cleanerScan) { cleaner.scan() }
+            Button(l10n.s.cleanerScan) { cleaner.scan(attended: true) }
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
             scheduleCard
+            screenshotsCard
             if !compact, !whatsAppEnabled { whatsAppOptInCard }
             // The Settings page has its own full tool for these downloads;
             // the panel gets this one-line home so the feature is findable
@@ -265,6 +283,52 @@ struct CleanerView: View {
         }
         .padding(compact ? 14 : 28)
         .frame(maxWidth: .infinity)
+    }
+
+    // MARK: Forgotten screenshots
+
+    /// Off plus the offered ages, and the stored value when it came from
+    /// elsewhere (a restored backup) and is not one of them.
+    private var screenshotAgeChoices: [Int] {
+        var choices = CleanerPolicy.screenshotAgeChoices
+        let current = CleanerPolicy.sanitizedScreenshotAgeDays(screenshotAgeDays)
+        if current > 0, !choices.contains(current) {
+            choices.append(current)
+            choices.sort()
+        }
+        return [0] + choices
+    }
+
+    /// How old an untouched screenshot must be to be listed, or off. The
+    /// Settings page explains it; the panel keeps it to one line.
+    private var screenshotsCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "camera.viewfinder").foregroundStyle(.secondary)
+                Text(l10n.s.cleanerCatScreenshots)
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Picker("", selection: $screenshotAgeDays) {
+                    ForEach(screenshotAgeChoices, id: \.self) { days in
+                        Text(days == 0
+                             ? l10n.s.cleanerScheduleOff
+                             : String(format: l10n.s.cleanerScreenshotsAfterFormat, days))
+                            .tag(days)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+            if !compact {
+                Text(l10n.s.cleanerScreenshotsSettingCaption)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: 380)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.05)))
     }
 
     // MARK: WhatsApp downloads (panel surface)
@@ -283,7 +347,7 @@ struct CleanerView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(11)
-        .frame(maxWidth: 380)
+        .frame(maxWidth: 380, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.05)))
     }
 
@@ -534,50 +598,23 @@ struct CleanerView: View {
     @ViewBuilder
     private var scheduleDetails: some View {
         if scheduleFrequency != .off {
-                HStack(spacing: 6) {
-                    if scheduleFrequency == .weekly {
-                        Picker("", selection: $scheduleWeekday) {
-                            ForEach(1...7, id: \.self) { day in
-                                Text(Calendar.current.standaloneWeekdaySymbols[day - 1].capitalized)
-                                    .tag(day)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                // The menu panel is too narrow for the weekday beside the time
+                // in most languages, and a row wider than the panel shifts all
+                // of its content past the left edge, so the weekday then takes
+                // its own row.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        weekdayPicker
+                        timePickers
+                        Spacer()
                     }
-                    if Self.uses12HourClock {
-                        Picker("", selection: scheduleHour12Binding) {
-                            ForEach(1...12, id: \.self) { hour in
-                                Text(String(hour)).tag(hour)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    } else {
-                        Picker("", selection: $scheduleHour) {
-                            ForEach(0..<24, id: \.self) { hour in
-                                Text(String(hour)).tag(hour)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-                    Picker("", selection: $scheduleMinute) {
-                        ForEach(minuteChoices, id: \.self) { minute in
-                            Text(String(format: ":%02d", minute)).tag(minute)
+                    VStack(alignment: .leading, spacing: 6) {
+                        weekdayPicker
+                        HStack(spacing: 6) {
+                            timePickers
+                            Spacer()
                         }
                     }
-                    .labelsHidden()
-                    .fixedSize()
-                    if Self.uses12HourClock {
-                        Picker("", selection: schedulePMBinding) {
-                            Text(Self.dayPeriodSymbols.am).tag(false)
-                            Text(Self.dayPeriodSymbols.pm).tag(true)
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-                    Spacer()
                 }
                 Toggle(l10n.s.cleanerScheduleNotifyToggle, isOn: $scheduleNotify)
                     .toggleStyle(.checkbox)
@@ -605,6 +642,57 @@ struct CleanerView: View {
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
+        }
+    }
+
+    @ViewBuilder
+    private var weekdayPicker: some View {
+        if scheduleFrequency == .weekly {
+            Picker("", selection: $scheduleWeekday) {
+                ForEach(1...7, id: \.self) { day in
+                    Text(Calendar.current.standaloneWeekdaySymbols[day - 1].capitalized)
+                        .tag(day)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+    }
+
+    /// The hour, the minutes and, on a twelve hour clock, AM or PM.
+    @ViewBuilder
+    private var timePickers: some View {
+        if Self.uses12HourClock {
+            Picker("", selection: scheduleHour12Binding) {
+                ForEach(1...12, id: \.self) { hour in
+                    Text(String(hour)).tag(hour)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        } else {
+            Picker("", selection: $scheduleHour) {
+                ForEach(0..<24, id: \.self) { hour in
+                    Text(String(hour)).tag(hour)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+        Picker("", selection: $scheduleMinute) {
+            ForEach(minuteChoices, id: \.self) { minute in
+                Text(String(format: ":%02d", minute)).tag(minute)
+            }
+        }
+        .labelsHidden()
+        .fixedSize()
+        if Self.uses12HourClock {
+            Picker("", selection: schedulePMBinding) {
+                Text(Self.dayPeriodSymbols.am).tag(false)
+                Text(Self.dayPeriodSymbols.pm).tag(true)
+            }
+            .labelsHidden()
+            .fixedSize()
         }
     }
 
@@ -640,11 +728,11 @@ struct CleanerView: View {
 
     private var lastRunLine: String {
         let ranAt = Self.nextRunFormatter.string(from: Date(timeIntervalSince1970: lastAutoRun))
-        if lastAutoFreed > 0 {
-            return String(format: l10n.s.cleanerScheduleLastFormat,
-                          Self.byteString(Int64(lastAutoFreed)))
-        }
-        return String(format: l10n.s.cleanerScheduleRanFormat, ranAt)
+        let line = lastAutoFreed > 0
+            ? String(format: l10n.s.cleanerScheduleLastFormat, Self.byteString(Int64(lastAutoFreed)))
+            : String(format: l10n.s.cleanerScheduleRanFormat, ranAt)
+        // A pass that moved nothing still reads as a normal run unless what it left is said.
+        return lastAutoFailed > 0 ? line + " " + l10n.s.uninstallerSomeFailed : line
     }
 
     /// Checked slightly delayed so a just fired authorization prompt has a
@@ -672,6 +760,10 @@ struct CleanerView: View {
             if let detail {
                 Text(detail).font(.caption).foregroundStyle(.tertiary)
             }
+            if cleaner.phase == .scanning {
+                Button(l10n.s.uninstallerCancel) { cleaner.reset() }
+                    .controlSize(compact ? .small : .large)
+            }
             Spacer(minLength: compact ? 24 : 0)
         }
         .frame(maxWidth: .infinity, minHeight: compact ? 0 : 320)
@@ -696,19 +788,27 @@ struct CleanerView: View {
                 }
                 .frame(maxWidth: .infinity)
             } else {
-                List {
-                    section(l10n.s.cleanerSafeSection, groups: DisplayGroup.allCases.filter(\.isSafe))
-                    section(l10n.s.cleanerOptionalSection, groups: DisplayGroup.allCases.filter { !$0.isSafe })
+                if compact {
+                    // The island, menu panel and launcher already scroll.
+                    // Keep the rows and Clean button in that same scroll area.
+                    VStack(alignment: .leading, spacing: 16) {
+                        resultsGroups
+                    }
+                    .padding(12)
+                } else {
+                    List { resultsGroups }
+                        .listStyle(.inset)
                 }
-                .listStyle(.inset)
-                // Inside the floating panel the list must not paint its own
-                // opaque backdrop over the panel's translucent material.
-                .scrollContentBackground(compact ? .hidden : .automatic)
-                .frame(minHeight: compact ? 280 : 0)
                 Divider()
                 resultsFooter
             }
         }
+    }
+
+    @ViewBuilder
+    private var resultsGroups: some View {
+        section(l10n.s.cleanerSafeSection, groups: DisplayGroup.allCases.filter(\.isSafe))
+        section(l10n.s.cleanerOptionalSection, groups: DisplayGroup.allCases.filter { !$0.isSafe })
     }
 
     private var resultsHeader: some View {
@@ -732,15 +832,33 @@ struct CleanerView: View {
     private func section(_ header: String, groups: [DisplayGroup]) -> some View {
         let visible = groups.filter { !items(for: $0).isEmpty }
         if !visible.isEmpty {
-            Section(header) {
-                ForEach(visible) { group in groupRow(group) }
+            if compact {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(header).font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(visible) { group in
+                        groupRow(group)
+                        Divider()
+                    }
+                }
+            } else {
+                Section(header) {
+                    ForEach(visible) { group in groupRow(group) }
+                }
             }
         }
     }
 
+    /// An open group draws its finds a page at a time, largest first. The
+    /// panels size themselves to their whole content, so every row drawn is
+    /// a live view that is measured again on each update: the thousands of
+    /// leftovers an old Mac collects froze the app when drawn at once. The
+    /// group's checkbox and size still cover every find, drawn or not.
     private func groupRow(_ group: DisplayGroup) -> some View {
         let group_items = items(for: group)
-        return DisclosureGroup {
+        let shown = Array(group_items.prefix(
+            CleanerPolicy.resultRowLimit(extraPages: extraRowPages[group, default: 0])))
+        return DisclosureGroup(isExpanded: expansionBinding(group)) {
             if group == .leftovers {
                 Text(l10n.s.cleanerLeftoversNote)
                     .font(.caption2)
@@ -751,10 +869,27 @@ struct CleanerView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            ForEach(group_items) { item in itemRow(item) }
+            ForEach(shown) { item in itemRow(item) }
+            if shown.count < group_items.count {
+                Button { showMoreRows(in: group) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(String(format: l10n.s.uninstallerFailedMoreFormat,
+                                    group_items.count - shown.count))
+                            .font(.system(size: 11))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.leading, 8)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         } label: {
             HStack(spacing: 10) {
-                Toggle("", isOn: groupBinding(group)).labelsHidden().toggleStyle(.checkbox)
+                Toggle("", sources: groupMarks(group), isOn: \.self)
+                    .labelsHidden().toggleStyle(.checkbox)
                 Image(systemName: group.icon)
                     .font(.system(size: 14))
                     .foregroundStyle(.secondary)
@@ -771,6 +906,25 @@ struct CleanerView: View {
             }
             .padding(.vertical, 3)
         }
+    }
+
+    private func showMoreRows(in group: DisplayGroup) {
+        extraRowPages[group, default: 0] += 1
+    }
+
+    /// Folding a group also forgets its extra pages, so it opens light again.
+    private func expansionBinding(_ group: DisplayGroup) -> Binding<Bool> {
+        Binding(
+            get: { expandedGroups.contains(group) },
+            set: { expanded in
+                if expanded {
+                    expandedGroups.insert(group)
+                } else {
+                    expandedGroups.remove(group)
+                    extraRowPages[group] = nil
+                }
+            }
+        )
     }
 
     private func itemRow(_ item: JunkCleaner.Item) -> some View {
@@ -861,11 +1015,27 @@ struct CleanerView: View {
                 return !group_items.isEmpty && group_items.allSatisfy(\.include)
             },
             set: { include in
-                for item in items(for: group) {
-                    cleaner.setInclude(include, for: item.id)
-                }
+                cleaner.setInclude(include, forItems: Set(items(for: group).map(\.id)))
             }
         )
+    }
+
+    /// The group's checkbox with three states: checked with every find
+    /// selected, empty with none, mixed with part of them. A group can hold
+    /// selected finds past the rows it draws, and an empty box would hide
+    /// them. The system toggle draws two sources that disagree as mixed:
+    /// the first is the whole group, the second only tells part from none.
+    /// A click on the mixed mark selects the whole group.
+    private func groupMarks(_ group: DisplayGroup) -> [Binding<Bool>] {
+        let whole = groupBinding(group)
+        let hasSelection = { items(for: group).contains(where: \.include) }
+        return [
+            Binding(get: { whole.wrappedValue },
+                    set: { include in
+                        whole.wrappedValue = include || (hasSelection() && !whole.wrappedValue)
+                    }),
+            Binding(get: hasSelection, set: { _ in }),
+        ]
     }
 
     private func prettyPath(_ url: URL) -> String {
@@ -893,6 +1063,10 @@ struct PanelCleanerView: View {
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button {
+                    // Closing means cancel: a scan left running would come
+                    // back on the next open. Cleaning in progress is left alone.
+                    let cleaner = JunkCleaner.shared
+                    if cleaner.phase == .scanning { cleaner.reset() }
                     onClose()
                 } label: {
                     Image(systemName: "xmark.circle.fill")

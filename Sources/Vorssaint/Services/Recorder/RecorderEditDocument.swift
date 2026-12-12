@@ -17,7 +17,11 @@ struct RecorderEditDocument: Codable, Equatable {
     var trimStart: Double
     var trimEnd: Double
     var quality: String
+    /// Export only: editing, cuts and overlays stay on their original clock.
+    var exportSpeed: Double
     var keepsSystemAudio: Bool
+    var exportFormat: String
+    var gifScalePercent: Int
     var gifSize: String
     var gifFrameRate: Int
     /// The background behind the recording, as the same JSON the screenshot
@@ -54,7 +58,10 @@ struct RecorderEditDocument: Codable, Equatable {
     init(trimStart: Double = 0,
          trimEnd: Double = 0,
          quality: String = RecorderSupport.Quality.balanced.rawValue,
+         exportSpeed: Double = 1,
          keepsSystemAudio: Bool = true,
+         exportFormat: String = RecorderSupport.ExportFormat.video.rawValue,
+         gifScalePercent: Int = 75,
          gifSize: String = RecorderSupport.GIFSize.medium.rawValue,
          gifFrameRate: Int = 12,
          backdrop: String = "",
@@ -78,7 +85,10 @@ struct RecorderEditDocument: Codable, Equatable {
         self.trimStart = trimStart
         self.trimEnd = trimEnd
         self.quality = quality
+        self.exportSpeed = exportSpeed
         self.keepsSystemAudio = keepsSystemAudio
+        self.exportFormat = exportFormat
+        self.gifScalePercent = gifScalePercent
         self.gifSize = gifSize
         self.gifFrameRate = gifFrameRate
         self.backdrop = backdrop
@@ -109,7 +119,11 @@ struct RecorderEditDocument: Codable, Equatable {
         trimEnd = try container.decodeIfPresent(Double.self, forKey: .trimEnd) ?? 0
         quality = try container.decodeIfPresent(String.self, forKey: .quality)
             ?? RecorderSupport.Quality.balanced.rawValue
+        exportSpeed = try container.decodeIfPresent(Double.self, forKey: .exportSpeed) ?? 1
         keepsSystemAudio = try container.decodeIfPresent(Bool.self, forKey: .keepsSystemAudio) ?? true
+        exportFormat = try container.decodeIfPresent(String.self, forKey: .exportFormat)
+            ?? RecorderSupport.ExportFormat.video.rawValue
+        gifScalePercent = try container.decodeIfPresent(Int.self, forKey: .gifScalePercent) ?? 75
         gifSize = try container.decodeIfPresent(String.self, forKey: .gifSize)
             ?? RecorderSupport.GIFSize.medium.rawValue
         gifFrameRate = try container.decodeIfPresent(Int.self, forKey: .gifFrameRate) ?? 12
@@ -152,6 +166,16 @@ struct RecorderEditDocument: Codable, Equatable {
         RecorderTimeline.outputDuration(trim: trim(duration: duration),
                                         cuts: RecorderTimeline.normalized(cuts: cuts,
                                                                           duration: duration))
+    }
+
+    var exportTiming: RecorderExportTiming {
+        RecorderExportTiming(speed: exportSpeed)
+    }
+
+    /// Separate from the editor's duration so seeking and undo retain their
+    /// source-time meaning. Speed is applied after trimming and cutting.
+    func exportDuration(duration: Double) -> Double {
+        exportTiming.outputTime(forSourceTime: outputDuration(duration: duration))
     }
 
     /// The zooms as they will actually be applied: normalized, and empty when
@@ -246,6 +270,21 @@ struct RecorderEditDocument: Codable, Equatable {
         RecorderSupport.sanitizedQuality(quality)
     }
 
+    var resolvedExportFormat: RecorderSupport.ExportFormat {
+        RecorderSupport.ExportFormat(rawValue: exportFormat) ?? .video
+    }
+
+    var resolvedGIFScalePercent: Int {
+        min(100, max(1, gifScalePercent))
+    }
+
+    func outputScale(for format: RecorderSupport.ExportFormat) -> Double {
+        switch format {
+        case .video: return Double(resolvedQuality.outputScale)
+        case .gif: return Double(resolvedGIFScalePercent) / 100
+        }
+    }
+
     var resolvedGIFSize: RecorderSupport.GIFSize {
         RecorderSupport.sanitizedGIFSize(gifSize)
     }
@@ -278,7 +317,7 @@ struct RecorderEditDocument: Codable, Equatable {
 
     /// Whether the finished video would run differently, which is what forces
     /// the preview to be rebuilt from a new composition rather than just
-    /// redrawn.
+    /// redrawn. Export speed deliberately does not change preview timing.
     func affectsTiming(_ other: RecorderEditDocument) -> Bool {
         cuts != other.cuts || trimStart != other.trimStart || trimEnd != other.trimEnd
     }
@@ -297,7 +336,7 @@ struct RecorderEditDocument: Codable, Equatable {
         return trim.start > 0.01 || trim.end < duration - 0.01 || !keepsSystemAudio
             || !keepsMicrophone || systemAudioGain != 1 || microphoneGain != 1
             || !cuts.isEmpty || !zoomSegments.isEmpty || !texts.isEmpty || !blurs.isEmpty
-            || !images.isEmpty
+            || !images.isEmpty || exportTiming.speed != 1
     }
 
     /// A damaged or hand-edited document can never wedge the editor: every
@@ -308,6 +347,9 @@ struct RecorderEditDocument: Codable, Equatable {
         document.trimStart = trim.start
         document.trimEnd = trim.end
         document.quality = resolvedQuality.rawValue
+        document.exportSpeed = exportTiming.speed
+        document.exportFormat = resolvedExportFormat.rawValue
+        document.gifScalePercent = resolvedGIFScalePercent
         document.gifSize = resolvedGIFSize.rawValue
         document.gifFrameRate = resolvedGIFFrameRate
         document.aspect = resolvedAspect.rawValue
@@ -335,6 +377,28 @@ struct RecorderEditDocument: Codable, Equatable {
         guard let data, let document = try? JSONDecoder().decode(RecorderEditDocument.self, from: data)
         else { return RecorderEditDocument() }
         return document
+    }
+}
+
+/// A bounded conversion between the edited timeline and the exported clock.
+/// The source clock here is after cuts, not the original recording's clock.
+struct RecorderExportTiming {
+    static let speedRange = 0.25...4.0
+    static let presets: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]
+    let speed: Double
+
+    init(speed: Double) {
+        self.speed = speed.isFinite && speed > 0
+            ? min(Self.speedRange.upperBound, max(Self.speedRange.lowerBound, speed))
+            : 1
+    }
+
+    func outputTime(forSourceTime seconds: Double) -> Double {
+        seconds / speed
+    }
+
+    func sourceTime(forOutputTime seconds: Double) -> Double {
+        seconds * speed
     }
 }
 

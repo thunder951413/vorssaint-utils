@@ -67,10 +67,22 @@ final class DisplayGammaCompositor {
         return captureLocked(id)
     }
 
+    var dimmedIDs: [CGDirectDisplayID] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(dims.keys)
+    }
+
+    func hasBaseline(_ id: CGDirectDisplayID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return baselines[id]?.fingerprint == Self.fingerprint(id)
+    }
+
     func isDimmed(_ id: CGDirectDisplayID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return dims[id] != nil
+        return dims[id] != nil && baselines[id]?.fingerprint == Self.fingerprint(id)
     }
 
     /// Sets one display's software dim; one or more lifts it.

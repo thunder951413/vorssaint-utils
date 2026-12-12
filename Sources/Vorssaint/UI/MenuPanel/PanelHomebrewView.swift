@@ -9,12 +9,12 @@ struct PanelHomebrewView: View {
 
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var homebrew = HomebrewManager.shared
+    @Environment(\.notchPresentation) private var inNotch
     @State private var query = ""
     @State private var searchKind: HomebrewPackageKind = .cask
     @State private var mode: PanelHomebrewMode = .search
     @State private var filter: PanelHomebrewFilter = .all
     @State private var pendingAction: HomebrewPendingAction?
-    @State private var showOperationDetails = false
 
     var onClose: () -> Void
 
@@ -40,8 +40,8 @@ struct PanelHomebrewView: View {
                 }
                 errorBanner
                 detailCard
-                operationCard
             }
+            operationCard
         }
         .onAppear {
             if homebrew.installed.isEmpty {
@@ -52,9 +52,6 @@ struct PanelHomebrewView: View {
         .onChange(of: mode) { _, _ in resetContextSelection() }
         .onChange(of: filter) { _, _ in resetContextSelection() }
         .onChange(of: searchKind) { _, _ in resetContextSelection() }
-        .onChange(of: homebrew.operationStatus?.targetID) { _, _ in
-            showOperationDetails = false
-        }
         .onDisappear {
             PanelInteractionState.shared.isPresentingPopoverModal = false
         }
@@ -214,13 +211,9 @@ struct PanelHomebrewView: View {
 
     private var installedControls: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Picker("", selection: $filter) {
-                Text("\(l10n.s.homebrewAll) \(homebrew.installed.count)").tag(PanelHomebrewFilter.all)
-                Text("\(l10n.s.homebrewCasks) \(installedCaskCount)").tag(PanelHomebrewFilter.cask)
-                Text("\(l10n.s.homebrewFormulas) \(installedFormulaCount)").tag(PanelHomebrewFilter.formula)
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
+            PanelHomebrewFilterPicker(selection: $filter, strings: l10n.s,
+                                      totalCount: homebrew.installed.count,
+                                      caskCount: installedCaskCount, formulaCount: installedFormulaCount)
 
             HStack(spacing: 7) {
                 Button {
@@ -387,6 +380,19 @@ struct PanelHomebrewView: View {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 10))
                     .foregroundStyle(.green)
+            } else {
+                Button {
+                    presentConfirmation(HomebrewPendingAction(action: .install, package: package))
+                } label: {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 22, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(homebrew.isBusy)
+                .help(l10n.s.homebrewInstall)
+                .accessibilityLabel(l10n.s.homebrewInstall)
             }
         }
         .padding(.horizontal, 7)
@@ -535,16 +541,9 @@ struct PanelHomebrewView: View {
 
     @ViewBuilder
     private var operationCard: some View {
-        if let status = homebrew.operationStatus {
-            HomebrewOperationStatusView(status: status,
-                                        log: homebrew.log,
-                                        terminalFallbackCommand: homebrew.terminalFallbackCommand,
-                                        compact: true,
-                                        showDetails: $showOperationDetails,
-                                        onCancel: homebrew.cancelOperation,
-                                        onClear: homebrew.clearLog,
-                                        onOpenTerminal: homebrew.openTerminalFallback)
-            .panelCard()
+        if let output = homebrew.operationOutput {
+            HomebrewOperationOutputView(homebrew: homebrew, output: output, compact: true)
+                .panelCard()
         }
     }
 
@@ -666,7 +665,11 @@ struct PanelHomebrewView: View {
 
     private var confirmationTitle: String {
         guard let pendingAction else { return "" }
-        switch pendingAction.action {
+        return dialogTitle(for: pendingAction)
+    }
+
+    private func dialogTitle(for action: HomebrewPendingAction) -> String {
+        switch action.action {
         case .install:
             return l10n.s.homebrewConfirmInstallTitle
         case .uninstall:
@@ -758,6 +761,16 @@ struct PanelHomebrewView: View {
     }
 
     private func presentConfirmation(_ action: HomebrewPendingAction) {
+        // The dialog would hang from the island as a sheet; there it asks on its own.
+        guard !inNotch else {
+            DispatchQueue.main.async {
+                guard NSAlert.confirmAboveIsland(dialogTitle(for: action), message: confirmationBody(for: action),
+                                                 action: actionTitle(for: action), destructive: action.action == .uninstall,
+                                                 cancel: l10n.s.uninstallerCancel) else { return }
+                run(action)
+            }
+            return
+        }
         PanelInteractionState.shared.isPresentingPopoverModal = true
         pendingAction = action
     }
@@ -769,7 +782,6 @@ struct PanelHomebrewView: View {
 
     private func resetContextSelection() {
         dismissConfirmation()
-        showOperationDetails = false
         homebrew.clearSelection()
     }
 }
@@ -777,14 +789,6 @@ struct PanelHomebrewView: View {
 private enum PanelHomebrewMode: String, CaseIterable, Identifiable {
     case search
     case installed
-
-    var id: String { rawValue }
-}
-
-private enum PanelHomebrewFilter: String, CaseIterable, Identifiable {
-    case all
-    case cask
-    case formula
 
     var id: String { rawValue }
 }

@@ -70,6 +70,18 @@ enum NotchNotificationTests {
         suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Chat"], applications: applications + [
             (name: "Chat", bundleIdentifier: "test.chat")]) == "test.chat",
                "multiple processes belonging to the same application do not create false ambiguity")
+        let installed = [(name: "Calendar", bundleIdentifier: "test.calendar"),
+                         (name: "Chat", bundleIdentifier: "test.chat-copy")]
+        suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Calendar"], running: applications,
+                                                                     installed: installed) == "test.calendar",
+               "a message from a closed app still resolves its installed source so it can be opened")
+        suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Chat"], running: applications,
+                                                                     installed: installed) == "test.chat",
+               "the running application wins over another installed copy with the same name")
+        suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Chat"], running: [],
+                                                                     installed: installed + [
+            (name: "Chat", bundleIdentifier: "test.chat")]) == nil,
+               "two installed apps sharing a name never pick one of them for a closed source")
         suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Contact photo", "Chat"], applications: applications) == "test.chat",
                "an application icon label can identify the source beside an unrelated contact image")
         suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Chat", "Mail"], applications: applications) == nil,
@@ -115,6 +127,27 @@ enum NotchNotificationTests {
         inbox = NotchNotificationInbox()
         suite.expect(inbox.items.isEmpty, "locking or disabling discards mirrored messages")
 
+        let kept = item(), onScreen = item(), expired = item()
+        _ = inbox.update([])
+        _ = inbox.update([kept, onScreen, expired])
+        _ = inbox.update([kept, onScreen])
+        inbox.dismiss(kept.id)
+        suite.expect(inbox.items.map(\.id) == [expired.id, onScreen.id],
+               "dismissing one mirror leaves the others in place")
+        inbox.clear()
+        suite.expect(inbox.items.isEmpty, "clear all empties live and expired mirrors together")
+        let next = item()
+        suite.expect(inbox.update([kept, onScreen, next]).map(\.id) == [next.id] && inbox.items.map(\.id) == [next.id],
+               "the first pass after clearing mirrors a new notification without restoring the cleared ones")
+        let later = item()
+        suite.expect(inbox.update([onScreen, next, later]).map(\.id) == [later.id]
+               && inbox.items.map(\.id) == [later.id, next.id],
+               "banners still on screen stay cleared while later notifications keep arriving")
+        inbox.clear()
+        inbox.clear()
+        suite.expect(inbox.items.isEmpty && inbox.update([]).isEmpty,
+               "clearing an empty inbox is harmless")
+
         let domain = "com.vorssaint.tests.notch-notifications"
         let defaults = UserDefaults(suiteName: domain)!
         defaults.removePersistentDomain(forName: domain)
@@ -122,10 +155,15 @@ enum NotchNotificationTests {
         for (key, value) in Defaults.registeredDefaults where key.hasPrefix("notch") { defaults.set(value, forKey: key) }
         for (key, value) in AppFeature.availabilityDefaults { defaults.set(value, forKey: key) }
         defaults.set(true, forKey: DefaultsKey.notchEnabled)
-        suite.expect(!NotchNotificationSupport.isEnabled(in: defaults), "enabling the notch never enables message mirroring")
+        suite.expect(NotchNotificationSupport.isEnabled(in: defaults), "installed notifications start enabled in the island")
+        defaults.set(false, forKey: DefaultsKey.notchNotificationsEnabled)
+        suite.expect(!NotchNotificationSupport.isEnabled(in: defaults), "message mirroring can be turned off")
         defaults.set(true, forKey: DefaultsKey.notchNotificationsEnabled)
-        suite.expect(NotchSupport.routes(.systemNotification, in: defaults), "an explicit opt-in enables new notification banners")
+        suite.expect(NotchSupport.routes(.systemNotification, in: defaults), "turning message mirroring back on enables new banners")
         suite.expect(!NotchNotificationSupport.dismissesNative(in: defaults), "native banners remain intact by default")
+        let hintWords = FeatureStrings.notchNotifications(.enUS).hideSystemBannerHint.lowercased().split { !$0.isLetter }
+        expect(hintWords.contains("desktop") && (hintWords.contains("app") || hintWords.contains("apps")),
+               "the banner setting names the per-app desktop alerts needed for mirroring")
         defaults.set(true, forKey: DefaultsKey.notchDismissNativeNotifications)
         suite.expect(NotchNotificationSupport.dismissesNative(in: defaults), "native closing requires both notification opt-ins")
         defaults.set(false, forKey: AppFeature.notchNotifications.availabilityKey)
@@ -172,19 +210,23 @@ enum NotchNotificationTests {
             for layout in NotchSize.allCases {
                 let geometry = NotchGeometry(screen: screen, safeAreaTop: physical ? 32 : 0,
                                              cameraWidth: physical ? 180 : 0, layout: layout, customWidth: 360)
-                let size = geometry.notificationPreviewSize(contentHeight: 180)
+                var measuredWidth: CGFloat = 0
+                let size = geometry.notificationPreviewSize { measuredWidth = $0; return 180 }
                 expect(size.width == min(400, geometry.expandedWidth) && size.width <= geometry.expandedWidth
                        && size.height == geometry.safeContentTop + 180 + NotchLayout.bottomInset
                        && screen.contains(geometry.frame(for: size)),
                        "the preview card is about a native banner wide, never wider than the island, and hugs its message")
-                expect(geometry.notificationPreviewContentWidth == size.width - NotchLayout.horizontalInset * 2,
+                expect(measuredWidth == size.width - NotchLayout.horizontalInset * 2,
                        "the measured text width is the card width minus the island's insets")
-                expect(geometry.notificationPreviewSize(contentHeight: 5_000).height <= screen.height - 48,
+                expect(geometry.notificationPreviewSize { _ in 5_000 }.height <= screen.height - 48,
                        "an overlong message cannot push the card past the display")
             }
         }
         let narrow = NotchGeometry(screen: CGRect(x: 0, y: 0, width: 640, height: 480), safeAreaTop: 32, cameraWidth: 210)
-        let narrowSize = narrow.notificationPreviewSize(contentHeight: 180)
+        let maximum = narrow.notificationPreviewSize(minimumWidth: 10_000) { _ in 180 }
+        expect(maximum.width == narrow.screen.width - 24 && narrow.screen.contains(narrow.frame(for: maximum)),
+               "a widened preview remains centered inside the available display")
+        let narrowSize = narrow.notificationPreviewSize { _ in 180 }
         expect(narrowSize.width == max(400, narrow.cameraWidth + 200) && narrowSize.width <= narrow.expandedWidth
                && narrow.screen.contains(narrow.frame(for: narrowSize)),
                "a wide camera keeps its clearance on either side of the card within a narrow display")

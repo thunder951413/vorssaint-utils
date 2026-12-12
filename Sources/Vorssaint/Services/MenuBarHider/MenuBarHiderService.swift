@@ -205,16 +205,17 @@ final class MenuBarHiderService: NSObject, ObservableObject {
             .merge(with: Just(.now))
             .sink { [weak self] _ in
                 guard let self else { return }
-                Task { await self.cacheItemsIfNeeded() }
+                Task { if self.running { await self.cacheItemsIfNeeded() } }
             }
             .store(in: &cancellables)
 
         // Rescan on app launch/termination
         NSWorkspace.shared.publisher(for: \.runningApplications)
-            .delay(for: 0.25, scheduler: DispatchQueue.main)
+            .dropFirst()
+            .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
-                Task { await self.cacheItemsIfNeeded() }
+                Task { if self.running { await self.cacheItemsIfNeeded() } }
             }
             .store(in: &cancellables)
 
@@ -245,6 +246,8 @@ final class MenuBarHiderService: NSObject, ObservableObject {
     }
 
     private func stop() {
+        if running { MenuBarHiderPrivateBridge.setCursorInBackground(false) }
+        refreshGeneration &+= 1
         running = false
         stopRehideChecks()
         stopEventMonitors()

@@ -75,7 +75,8 @@ final class ScreenshotShareService: ObservableObject {
 
     func createLink(pngData: Data,
                     duration: ScreenshotShareDuration) async throws -> ScreenshotShareRecord {
-        guard UserDefaults.standard.bool(forKey: DefaultsKey.screenshotSharingEnabled) else {
+        guard AppFeature.screenshot.isAvailable,
+              UserDefaults.standard.bool(forKey: DefaultsKey.screenshotSharingEnabled) else {
             throw ScreenshotShareError.unavailable
         }
         guard !pngData.isEmpty,
@@ -159,13 +160,8 @@ final class ScreenshotShareService: ObservableObject {
         }
     }
 
-    @discardableResult
-    func copy(_ url: URL) async -> Bool {
-        await withCheckedContinuation { continuation in
-            GeneralPasteboardAccess.shared.copyString(url.absoluteString) {
-                continuation.resume(returning: $0)
-            }
-        }
+    func copy(_ url: URL, completion: @escaping (Bool) -> Void = { _ in }) {
+        GeneralPasteboardAccess.shared.copyString(url.absoluteString, completion: completion)
     }
 
     private func deleteRemote(_ record: ScreenshotShareRecord) async throws {

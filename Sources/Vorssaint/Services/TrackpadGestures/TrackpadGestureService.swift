@@ -89,7 +89,10 @@ final class MultitouchDeviceHub: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var consumers: [String: DeviceFrameConsumer] = [:]
+    private var consumers: [String: DeviceFrameConsumer] = [:] {
+        didSet { frameConsumers = Array(consumers.values) }
+    }
+    private var frameConsumers: [DeviceFrameConsumer] = []
     private var deviceList: CFArray?
     private var usesRefconCallback = false
     private var observers: [NSObjectProtocol] = []
@@ -158,7 +161,7 @@ final class MultitouchDeviceHub: @unchecked Sendable {
                                    touches: UnsafeMutableRawPointer?,
                                    count: Int,
                                    timestamp: Double) {
-        let snapshot = lock.withLock { Array(consumers.values) }
+        let snapshot = lock.withLock { frameConsumers }
         for consumer in snapshot {
             consumer(device, touches, count, timestamp)
         }
@@ -191,8 +194,10 @@ final class MultitouchDeviceHub: @unchecked Sendable {
     }
 
     private func startDevices() {
-        guard deviceList == nil,
-              let createFn = Self.createListFn,
+        // A second subscriber shares live devices. It must not zero the
+        // count and make the gesture engine immediately unsubscribe.
+        guard deviceList == nil else { return }
+        guard let createFn = Self.createListFn,
               let startFn = Self.startFn,
               Self.registerFn != nil || Self.registerRefconFn != nil,
               let list = createFn()?.takeRetainedValue(),

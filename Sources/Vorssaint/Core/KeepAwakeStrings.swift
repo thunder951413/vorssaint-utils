@@ -11,6 +11,8 @@ struct KeepAwakeAutomationStrings {
     let externalDisplayActive: String
     let powerToggle: String
     let powerActive: String
+    let powerDisconnectDelay: String
+    let waitingForPower: String
     let runningAppsToggle: String
     let runningAppsActive: String
     let runningAppsListTitle: String
@@ -31,7 +33,8 @@ struct KeepAwakeAutomationStrings {
         requireAll ? automationCaptionAll : automationCaption
     }
 
-    func activeStatus(for conditions: Set<KeepAwakeAutomationCondition>) -> String {
+    func activeStatus(for conditions: Set<KeepAwakeAutomationCondition>, waitingForPower: Bool) -> String {
+        if waitingForPower { return self.waitingForPower }
         if conditions == [.externalDisplay] { return externalDisplayActive }
         if conditions == [.power] { return powerActive }
         if conditions == [.runningApps] { return runningAppsActive }
@@ -52,6 +55,7 @@ extension FeatureStrings {
         case .tr: return .tr
         case .ru: return .ru
         case .es: return .es
+        case .sk: return .sk
         case .de: return .de
         case .fr: return .fr
         case .it: return .it
@@ -60,6 +64,7 @@ extension FeatureStrings {
         case .zhHans: return .zhHans
         case .zhTW: return .zhTW
         case .zhHK: return .zhHK
+        case .uk: return .uk
         }
     }
 
@@ -70,6 +75,7 @@ extension FeatureStrings {
         case .tr: return .tr
         case .ru: return .ru
         case .es: return .es
+        case .sk: return .sk
         case .de: return .de
         case .fr: return .fr
         case .it: return .it
@@ -78,6 +84,7 @@ extension FeatureStrings {
         case .zhHans: return .zhHans
         case .zhTW: return .zhTW
         case .zhHK: return .zhHK
+        case .uk: return .uk
         }
     }
 }
@@ -106,6 +113,11 @@ extension KeepAwakeDisplaySleepStrings {
     static let es = KeepAwakeDisplaySleepStrings(
         allowDisplaySleep: "Permitir que la pantalla se apague",
         allowDisplaySleepCaption: "Mantiene el Mac activo mientras la pantalla sigue su temporizador de reposo habitual."
+    )
+
+    static let sk = KeepAwakeDisplaySleepStrings(
+        allowDisplaySleep: "Povoliť uspatie displeja",
+        allowDisplaySleepCaption: "Udržiava Mac v bdelom stave, zatiaľ čo displej sa riadi bežným časovačom uspávania."
     )
 
     static let de = KeepAwakeDisplaySleepStrings(
@@ -147,6 +159,10 @@ extension KeepAwakeDisplaySleepStrings {
         allowDisplaySleep: "允許顯示器進入睡眠",
         allowDisplaySleepCaption: "Mac 保持喚醒，顯示器仍會按正常時間關閉。"
     )
+    static let uk = KeepAwakeDisplaySleepStrings(
+        allowDisplaySleep: "Дозволити дисплею засинати",
+        allowDisplaySleepCaption: "Не дає Mac заснути, поки дисплей слідує своєму звичайному таймеру сну."
+    )
 }
 
 extension KeepAwakeAutomationStrings {
@@ -158,6 +174,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "Active while an external display is connected",
         powerToggle: "Power",
         powerActive: "Active while connected to power",
+        powerDisconnectDelay: "Delay after unplugging power",
+        waitingForPower: "Waiting for power to return…",
         runningAppsToggle: "Applications",
         runningAppsActive: "Active while a selected app is running",
         runningAppsListTitle: "Selected apps",
@@ -180,6 +198,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "Ativo enquanto há um monitor externo conectado",
         powerToggle: "Energia",
         powerActive: "Ativo enquanto está conectado à energia",
+        powerDisconnectDelay: "Atraso ao desconectar da energia",
+        waitingForPower: "Aguardando a energia voltar…",
         runningAppsToggle: "Aplicativos",
         runningAppsActive: "Ativo enquanto um app selecionado estiver aberto",
         runningAppsListTitle: "Apps selecionados",
@@ -202,6 +222,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "Harici ekran bağlı olduğu sürece etkin",
         powerToggle: "Güç",
         powerActive: "Güce bağlı olduğu sürece etkin",
+        powerDisconnectDelay: "Güç kesildikten sonra bekleme süresi",
+        waitingForPower: "Güç bağlantısı bekleniyor…",
         runningAppsToggle: "Uygulamalar",
         runningAppsActive: "Seçili bir uygulama çalışırken etkin",
         runningAppsListTitle: "Seçili uygulamalar",
@@ -224,6 +246,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "Активно, пока подключён внешний дисплей",
         powerToggle: "Питание",
         powerActive: "Активно, пока подключено питание",
+        powerDisconnectDelay: "Задержка после отключения питания",
+        waitingForPower: "Ожидание восстановления питания…",
         runningAppsToggle: "Приложения",
         runningAppsActive: "Активно, пока запущено выбранное приложение",
         runningAppsListTitle: "Выбранные приложения",
@@ -246,6 +270,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "Activo mientras haya una pantalla externa conectada",
         powerToggle: "Corriente",
         powerActive: "Activo mientras está conectado a la corriente",
+        powerDisconnectDelay: "Espera tras desconectar la corriente",
+        waitingForPower: "Esperando a que vuelva la corriente…",
         runningAppsToggle: "Aplicaciones",
         runningAppsActive: "Activo mientras se ejecuta una app seleccionada",
         runningAppsListTitle: "Apps seleccionadas",
@@ -260,6 +286,30 @@ extension KeepAwakeAutomationStrings {
         automationCaptionAll: "Se activa solo cuando todas las condiciones seleccionadas están activas."
     )
 
+    static let sk = KeepAwakeAutomationStrings(
+        automationSection: "Automatizácia",
+        automationCaption: "Spustí sa, keď je aktívna ktorákoľvek vybraná podmienka.",
+        automationOff: "Vypnuté",
+        externalDisplayToggle: "Externý displej",
+        externalDisplayActive: "Aktívne, kým je pripojený externý displej",
+        powerToggle: "Napájanie",
+        powerActive: "Aktívne, kým je pripojené napájanie",
+        powerDisconnectDelay: "Oneskorenie po odpojení napájania",
+        waitingForPower: "Čaká sa na obnovenie napájania…",
+        runningAppsToggle: "Aplikácie",
+        runningAppsActive: "Aktívne, kým beží vybraná aplikácia",
+        runningAppsListTitle: "Vybrané aplikácie",
+        runningAppsAddButton: "Pridať aplikáciu…",
+        runningAppsRemoveButton: "Odstrániť",
+        runningAppsListCaption: "Bdelý režim je aktívny, kým je otvorená ktorákoľvek z týchto aplikácií, aj na pozadí.",
+        automationActive: "Aktívne, pretože je splnená automatická podmienka",
+        pauseWhenLockedToggle: "Pozastaviť, keď je Mac uzamknutý",
+        pauseWhenLockedCaption: "Počas uzamknutia sa riadi bežnými pravidlami uspávania a po odomknutí pokračuje zvyšná časť relácie.",
+        matchAny: "Ktorákoľvek",
+        matchAll: "Všetky",
+        automationCaptionAll: "Spustí sa iba vtedy, keď sú aktívne všetky vybrané podmienky."
+    )
+
     static let de = KeepAwakeAutomationStrings(
         automationSection: "Automatik",
         automationCaption: "Startet, wenn eine ausgewählte Bedingung erfüllt ist.",
@@ -268,6 +318,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "Aktiv, solange ein externes Display verbunden ist",
         powerToggle: "Strom",
         powerActive: "Aktiv, solange Strom verbunden ist",
+        powerDisconnectDelay: "Verzögerung nach Trennen vom Strom",
+        waitingForPower: "Warten auf die Stromversorgung …",
         runningAppsToggle: "Apps",
         runningAppsActive: "Aktiv, solange eine ausgewählte App läuft",
         runningAppsListTitle: "Ausgewählte Apps",
@@ -290,6 +342,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "Actif tant qu’un écran externe est connecté",
         powerToggle: "Secteur",
         powerActive: "Actif tant que le Mac est branché sur secteur",
+        powerDisconnectDelay: "Délai après débranchement du secteur",
+        waitingForPower: "En attente du retour de l’alimentation…",
         runningAppsToggle: "Applications",
         runningAppsActive: "Actif tant qu’une app sélectionnée est ouverte",
         runningAppsListTitle: "Apps sélectionnées",
@@ -312,6 +366,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "Attivo mentre è collegato uno schermo esterno",
         powerToggle: "Alimentazione",
         powerActive: "Attivo mentre è collegato all’alimentazione",
+        powerDisconnectDelay: "Ritardo dopo lo scollegamento dall’alimentazione",
+        waitingForPower: "In attesa del ripristino dell’alimentazione…",
         runningAppsToggle: "App",
         runningAppsActive: "Attivo mentre un’app selezionata è in esecuzione",
         runningAppsListTitle: "App selezionate",
@@ -334,6 +390,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "外部ディスプレイ接続中は有効",
         powerToggle: "電源",
         powerActive: "電源に接続されている間は有効",
+        powerDisconnectDelay: "電源を外してからの待機時間",
+        waitingForPower: "電源の復帰を待機中…",
         runningAppsToggle: "アプリケーション",
         runningAppsActive: "選択したアプリの実行中は有効",
         runningAppsListTitle: "選択したアプリ",
@@ -356,6 +414,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "외부 디스플레이가 연결된 동안 활성화",
         powerToggle: "전원",
         powerActive: "전원에 연결된 동안 활성화",
+        powerDisconnectDelay: "전원 분리 후 대기 시간",
+        waitingForPower: "전원이 다시 연결되기를 기다리는 중…",
         runningAppsToggle: "앱",
         runningAppsActive: "선택한 앱이 실행 중일 때 활성화",
         runningAppsListTitle: "선택한 앱",
@@ -378,12 +438,14 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "外接显示器连接期间保持唤醒",
         powerToggle: "电源",
         powerActive: "连接电源期间保持唤醒",
-        runningAppsToggle: "应用程序",
-        runningAppsActive: "所选应用运行期间保持唤醒",
-        runningAppsListTitle: "所选应用",
-        runningAppsAddButton: "添加应用…",
+        powerDisconnectDelay: "断开电源后的延迟",
+        waitingForPower: "正在等待恢复供电…",
+        runningAppsToggle: "App",
+        runningAppsActive: "所选 App 运行期间保持唤醒",
+        runningAppsListTitle: "所选 App",
+        runningAppsAddButton: "添加 App…",
         runningAppsRemoveButton: "移除",
-        runningAppsListCaption: "只要这些应用中有任一在运行（包括后台），就会保持唤醒。",
+        runningAppsListCaption: "只要这些 App 中有任一在运行（包括后台），就会保持唤醒。",
         automationActive: "因满足自动条件而保持唤醒",
         pauseWhenLockedToggle: "Mac 锁定时暂停",
         pauseWhenLockedCaption: "锁定期间遵循正常的睡眠设置，解锁后继续剩余时段。",
@@ -400,6 +462,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "外接顯示器連接期間保持喚醒",
         powerToggle: "電源",
         powerActive: "連接電源期間保持喚醒",
+        powerDisconnectDelay: "拔除電源後的延遲",
+        waitingForPower: "正在等待恢復供電…",
         runningAppsToggle: "應用程式",
         runningAppsActive: "所選 App 執行期間保持喚醒",
         runningAppsListTitle: "所選 App",
@@ -422,6 +486,8 @@ extension KeepAwakeAutomationStrings {
         externalDisplayActive: "外置顯示器連接期間保持喚醒",
         powerToggle: "電源",
         powerActive: "連接電源期間保持喚醒",
+        powerDisconnectDelay: "拔除電源後的延遲",
+        waitingForPower: "正在等候恢復供電…",
         runningAppsToggle: "應用程式",
         runningAppsActive: "所選 App 執行期間保持喚醒",
         runningAppsListTitle: "所選 App",
@@ -434,5 +500,28 @@ extension KeepAwakeAutomationStrings {
         matchAny: "任一",
         matchAll: "所有",
         automationCaptionAll: "只有當所有已選條件都符合時才啟動。"
+    )
+    static let uk = KeepAwakeAutomationStrings(
+        automationSection: "Автоматизація",
+        automationCaption: "Запускається, коли будь-яка обрана умова активна.",
+        automationOff: "Вимкнено",
+        externalDisplayToggle: "Зовнішній дисплей",
+        externalDisplayActive: "Активно при підключеному зовнішньому дисплеї",
+        powerToggle: "Живлення",
+        powerActive: "Активно при підключеному живленні",
+        powerDisconnectDelay: "Затримка після відʼєднання живлення",
+        waitingForPower: "Очікування відновлення живлення…",
+        runningAppsToggle: "Програми",
+        runningAppsActive: "Активно, поки запущена обрана програма",
+        runningAppsListTitle: "Обрані програми",
+        runningAppsAddButton: "Додати програму…",
+        runningAppsRemoveButton: "Видалити",
+        runningAppsListCaption: "Режим без сну вмикається, поки будь-яка з цих програм відкрита, навіть у фоновому режимі.",
+        automationActive: "Активно, оскільки виконано автоматичну умову",
+        pauseWhenLockedToggle: "Призупиняти, коли Mac заблоковано",
+        pauseWhenLockedCaption: "Під час блокування діють звичайні правила сну; після розблокування сеанс продовжується.",
+        matchAny: "Будь-яка",
+        matchAll: "Усі",
+        automationCaptionAll: "Запускається лише коли всі обрані умови активні."
     )
 }

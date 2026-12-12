@@ -5,6 +5,7 @@ import Accelerate
 import AppKit
 import Combine
 import CoreAudio
+import CoreAudioTapCompat
 import Foundation
 
 /// Reads the current player's audio output and turns it into seven levels
@@ -22,6 +23,7 @@ final class NotchAudioLevelService: ObservableObject {
     private var subscription: AnyCancellable?
     private var reader: NotchAudioLevelReader?
     private var readerPID: pid_t = 0
+    private var readerID: UUID?
     private var silence = NotchAudioLevelSupport.SilenceMemory()
     private var stopWork: DispatchWorkItem?
 
@@ -30,6 +32,7 @@ final class NotchAudioLevelService: ObservableObject {
     func syncWithPreferences() {
         enabled = AppFeature.notchLiveEqualizer.isAvailable && NotchSupport.isEnabled()
             && NotchAudioLevelSupport.isSupported && NotchAudioLevelSupport.isEnabled()
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if enabled {
             if subscription == nil {
                 silence.rearm()
@@ -48,6 +51,7 @@ final class NotchAudioLevelService: ObservableObject {
         reader?.stop()
         reader = nil
         readerPID = 0
+        readerID = nil
         if levels != nil { levels = nil }
     }
 
@@ -59,8 +63,12 @@ final class NotchAudioLevelService: ObservableObject {
             scheduleStop()
             return
         }
+        // A reader that has not heard sound may already be reporting silence
+        // from the pause. Give the resumed play a fresh chance, and a new
+        // reader identity, while keeping audible readers through short pauses.
+        let resumeBeforeSound = stopWork != nil && levels == nil
         stopWork?.cancel(); stopWork = nil
-        guard readerPID != pid else { return }
+        guard readerPID != pid || resumeBeforeSound else { return }
         // Release the previous player before deciding about this one, or its
         // reader would keep the bars on somebody else's levels.
         stop()
@@ -71,14 +79,30 @@ final class NotchAudioLevelService: ObservableObject {
     }
 
     private func read(_ pid: pid_t, on identity: NotchMusicIdentity) {
+        // A stopped reader can finish a slow device call after its replacement
+        // has started for the same player. Only this reading may publish.
+        let id = UUID()
+        readerID = id
         let created = NotchAudioLevelReader(pid: pid, onLevels: { [weak self] next in
-            DispatchQueue.main.async { self?.receive(next, from: pid) }
+            DispatchQueue.main.async {
+                guard let self, self.readerID == id else { return }
+                self.receive(next, from: pid)
+            }
         }, onSilence: { [weak self] in
-            DispatchQueue.main.async { self?.giveUp(pid, on: identity) }
+            DispatchQueue.main.async {
+                guard let self, self.readerID == id else { return }
+                self.giveUp(pid, on: identity)
+            }
         }, onUnavailable: { [weak self] in
-            DispatchQueue.main.async { self?.release(pid) }
+            DispatchQueue.main.async {
+                guard let self, self.readerID == id else { return }
+                self.release(pid)
+            }
         }, onProcessesLeft: { [weak self] in
-            DispatchQueue.main.async { self?.restart(pid, on: identity) }
+            DispatchQueue.main.async {
+                guard let self, self.readerID == id else { return }
+                self.restart(pid, on: identity)
+            }
         })
         reader = created
         created.start()
@@ -89,14 +113,22 @@ final class NotchAudioLevelService: ObservableObject {
     /// starts over, since the new process may be the silent kind.
     private func restart(_ pid: pid_t, on identity: NotchMusicIdentity) {
         guard enabled, readerPID == pid else { return }
+        // Paused, the player may have just let go of its audio: reading again
+        // now would only hear silence and write this track off before the next
+        // play, which starts a fresh reader on its own.
+        let pausing = stopWork != nil
         stop()
+        guard !pausing else { return }
         readerPID = pid
         read(pid, on: identity)
     }
 
     private func giveUp(_ pid: pid_t, on identity: NotchMusicIdentity) {
         guard readerPID == pid else { return }
-        silence.giveUp(on: identity)
+        // Paused, the tap hears the player letting go of its audio, and the
+        // pause already armed the next play; only a play that stayed silent
+        // is written off.
+        if stopWork == nil { silence.giveUp(on: identity) }
         stop()
     }
 
@@ -120,7 +152,7 @@ final class NotchAudioLevelService: ObservableObject {
     }
 
     private func receive(_ next: [Double], from pid: pid_t) {
-        guard reader != nil, readerPID == pid else { return }
+        guard reader != nil, readerPID == pid, levels != next else { return }
         levels = next
     }
 }
@@ -202,6 +234,10 @@ private final class NotchAudioLevelReader {
     private var hostDeviceUID: String?
     private var sampleRate: Double = 0
     private var tapped: [AudioObjectID] = []
+    /// What the tap's mixdown took from the player's sound, given back before
+    /// the analysis. See `followLevel`.
+    private var levelCompensation: Float = 1
+    private var levelWatch: LevelCompensationWatch?
     /// Names this reader's listener registrations. See `NotchAudioLevelListeners`.
     private let listenerClient = NotchAudioLevelListeners.reserve()
     private var deviceListening = false
@@ -254,19 +290,41 @@ private final class NotchAudioLevelReader {
         let objects = Self.processObjects(for: pid)
         guard !objects.isEmpty else { return false }
         tapped = objects
-        let description = CATapDescription(stereoMixdownOfProcesses: objects)
-        description.name = "Vorssaint Island Levels"
-        description.isPrivate = true
-        description.muteBehavior = .unmuted
         var tapID = AudioObjectID(0)
-        guard AudioHardwareCreateProcessTap(description, &tapID) == noErr, tapID != 0 else { return false }
+        guard let uuid = createPrivateAudioTap(.stereoMixdown, processes: objects as [NSNumber], deviceUID: nil,
+                                               name: "Vorssaint Island Levels", muteBehavior: .unmuted, id: &tapID)
+        else { return false }
         self.tapID = tapID
-        tapUID = description.uuid.uuidString
+        tapUID = uuid.uuidString
         var format = AudioStreamBasicDescription()
         if Self.read(tapID, kAudioTapPropertyFormat, &format), format.mChannelsPerFrame > 0 {
             tapChannels = Int(format.mChannelsPerFrame)
         }
+        followLevel(of: objects)
         return true
+    }
+
+    /// The mixdown divides what the player plays on an output with more than
+    /// two channels by that output's channel pairs (FB13479345, see
+    /// `MixerRoutingSupport.tapLevelCompensation`), so the bars moved less
+    /// with a TV or an audio interface as the output. The analysis gives that
+    /// level back, and the watch follows the player to another output.
+    private func followLevel(of objects: [AudioObjectID]) {
+        let watch = LevelCompensationWatch.started(objects: objects) { [weak self] value in
+            self?.queue.async { [weak self] in
+                // A watch already replaced can still answer for the processes
+                // of an older tap.
+                guard let self, !self.stopped, self.tapped == objects else { return }
+                self.levelCompensation = value
+            }
+        }
+        stopFollowingLevel()
+        levelWatch = watch
+    }
+
+    private func stopFollowingLevel() {
+        levelWatch?.stop()
+        levelWatch = nil
     }
 
     private func buildPipeline() -> Bool {
@@ -355,6 +413,7 @@ private final class NotchAudioLevelReader {
                                               Self.processCallback, listenerClient)
             processListening = false
         }
+        stopFollowingLevel()
         tapped = []
         teardownPipeline()
         let tapID = self.tapID
@@ -487,13 +546,19 @@ private final class NotchAudioLevelReader {
         // Levels are reported only once sound has arrived, so the bars keep
         // their usual motion while the tap warms up, and give this play up
         // when the tap only ever delivers silence.
-        guard ring.hasHeard else {
+        guard ring.hasHeard(gain: levelCompensation) else {
             if NotchAudioLevelSupport.fallsBack(heard: false, elapsed: ProcessInfo.processInfo.systemUptime - startedAt) {
                 release(reporting: onSilence)
             }
             return
         }
         guard ring.latest(into: &samples) else { return }
+        if levelCompensation > 1 {
+            var gain = levelCompensation
+            samples.withUnsafeMutableBufferPointer { buffer in
+                vDSP_vsmul(buffer.baseAddress!, 1, &gain, buffer.baseAddress!, 1, vDSP_Length(buffer.count))
+            }
+        }
         let magnitudes = analyzer.magnitudes(of: samples)
         let raw = NotchAudioLevelSupport.bandLevels(magnitudes: magnitudes, bands: analyzer.bands)
         onLevels(smoother.next(raw))
@@ -536,7 +601,7 @@ private final class NotchAudioLevelReader {
         for object in AppVolumeMixer.audioProcessObjects() {
             var owner: pid_t = -1
             guard read(object, kAudioProcessPropertyPID, &owner), owner > 0,
-                  owner == pid || ResponsibleProcess.regularAppOwner(of: owner)?.processIdentifier == pid
+                  owner == pid || ResponsibleProcess.regularAppOwnerPid(of: owner) == pid
             else { continue }
             objects.append(object)
         }
@@ -582,13 +647,18 @@ private final class NotchAudioRing {
     private var samples: [Float]
     private var head = 0
     private var filled = 0
+    private var peak: Float = 0
     private var heard = false
     private let capacity: Int
 
-    /// Whether any sample so far carried sound rather than digital silence.
-    var hasHeard: Bool {
+    /// Whether any sample so far, turned up by `gain`, carried sound rather
+    /// than digital silence. The gain is what the tap's mixdown took, so a
+    /// quiet player on a wide output is not written off as silent. Once
+    /// heard, a lower correction must not undo that proof of sound.
+    func hasHeard(gain: Float) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        if peak * gain > 0.001 { heard = true }
         return heard
     }
 
@@ -614,7 +684,7 @@ private final class NotchAudioRing {
             loudest = max(loudest, abs(mono))
         }
         filled = min(capacity, filled + frames)
-        if loudest > 0.001 { heard = true }
+        peak = max(peak, loudest)
     }
 
     /// The most recent `output.count` samples, oldest first. False until

@@ -36,6 +36,11 @@ struct FanControlTemperatureReading: Codable, Equatable, Sendable {
     let celsius: Double
 }
 
+struct FanControlTemperatureSample {
+    let readings: [FanControlTemperatureReading]
+    let gpuPoweredDown: Bool
+}
+
 struct FanControlCurvePoint: Codable, Equatable, Sendable {
     var temperature: Int
     var coolingLevel: Int
@@ -55,14 +60,18 @@ struct FanControlConfiguration: Codable, Equatable, Sendable {
     var accelerationFactor: Double
 
     static let defaultCurve = FanControlCurve(
-        sensor: .hottestCPU,
+        sensor: .hottestSoC,
         points: [
-            FanControlCurvePoint(temperature: FanControlPolicy.defaultThreshold,
-                                 coolingLevel: 0),
-            FanControlCurvePoint(temperature: FanControlPolicy.emergencyTemperature,
-                                 coolingLevel: 100),
+            FanControlCurvePoint(temperature: 50, coolingLevel: 0),
+            FanControlCurvePoint(temperature: 70, coolingLevel: 100),
         ]
     )
+
+    static func curve(_ curves: [FanControlCurve]) -> FanControlConfiguration {
+        FanControlConfiguration(mode: .curve,
+                                manualLevel: FanControlPolicy.defaultCoolingLevel,
+                                curves: curves)
+    }
 
     static func manual(level: Int) -> FanControlConfiguration {
         FanControlConfiguration(mode: .manual, manualLevel: level,
@@ -88,7 +97,7 @@ struct FanControlConfiguration: Codable, Equatable, Sendable {
     }
 
     init(mode: FanControlMode, manualLevel: Int, curves: [FanControlCurve],
-         sensor: FanControlTemperatureSource, threshold: Int, accelerationFactor: Double) {
+         sensor: FanControlTemperatureSource = FanControlPolicy.defaultSensor, threshold: Int = FanControlPolicy.defaultThreshold, accelerationFactor: Double = 1) {
         self.mode = mode
         self.manualLevel = manualLevel
         self.curves = curves
@@ -153,12 +162,19 @@ struct FanControlSnapshot: Codable, Equatable, Sendable {
     var coolingLevel: Int?
     var configuration: FanControlConfiguration?
     var temperatures: [FanControlTemperatureReading]?
+    var gpuPoweredDown: Bool?
 
     static let empty = FanControlSnapshot(fans: [], isCooling: false,
                                           endsAt: nil, stopReason: nil,
                                           coolingLevel: nil,
                                           configuration: nil,
                                           temperatures: nil)
+
+    var availableTemperatureSources: Set<FanControlTemperatureSource> {
+        var sources = Set((temperatures ?? []).map(\.source))
+        if gpuPoweredDown == true { sources.insert(.hottestGPU) }
+        return sources
+    }
 }
 
 enum FanControlStopReason: String, Codable, Equatable, Sendable {
@@ -181,17 +197,30 @@ enum FanControlErrorCode: String, Codable, Equatable, Error, Sendable {
 }
 
 struct FanControlResponse: Codable, Equatable, Sendable {
+    // Advertised by status even if the helper cannot read fan telemetry.
+    var supportsUnregisterPreparation: Bool?
     let succeeded: Bool
     let snapshot: FanControlSnapshot
     let error: FanControlErrorCode?
+    // Advertised by an accepted Apply. Older helpers omit this key.
+    let supportsOwnedRestore: Bool?
+    // Present only when this request caused the stop. The snapshot is global.
+    let localStopReason: FanControlStopReason?
+    // The failed Apply made no manual change or rolled its own writes back.
+    let retryableApply: Bool?
 
-    static func success(_ snapshot: FanControlSnapshot) -> FanControlResponse {
-        FanControlResponse(succeeded: true, snapshot: snapshot, error: nil)
+    static func success(_ snapshot: FanControlSnapshot,
+                        supportsOwnedRestore: Bool? = nil) -> FanControlResponse {
+        FanControlResponse(succeeded: true, snapshot: snapshot, error: nil,
+                           supportsOwnedRestore: supportsOwnedRestore, localStopReason: nil, retryableApply: nil)
     }
 
     static func failure(_ error: FanControlErrorCode,
-                        snapshot: FanControlSnapshot = .empty) -> FanControlResponse {
-        FanControlResponse(succeeded: false, snapshot: snapshot, error: error)
+                        snapshot: FanControlSnapshot = .empty,
+                        localStopReason: FanControlStopReason? = nil,
+                        retryableApply: Bool? = nil) -> FanControlResponse {
+        FanControlResponse(succeeded: false, snapshot: snapshot, error: error,
+                           supportsOwnedRestore: nil, localStopReason: localStopReason, retryableApply: retryableApply)
     }
 }
 
@@ -218,7 +247,8 @@ enum FanControlPolicy {
     static let minimumCurvePointCount = 2
     static let maximumCurvePointCount = 8
     static let maximumCurveCount = FanControlTemperatureSource.allCases.count
-    static let curveHysteresis = 3.0
+    static let curveHysteresis = 2.0
+    static let sensorHysteresis = 3.0
     static let defaultSensor = FanControlTemperatureSource.packageCPU
     static let minimumThreshold = 40
     static let maximumThreshold = 80
@@ -320,6 +350,7 @@ enum FanControlPolicy {
         case .manual:
             return validCoolingLevel(configuration.manualLevel)
         case .curve:
+            if !configuration.curves.isEmpty { return validCurves(configuration.curves) }
             return validThreshold(configuration.threshold)
                 && validAccelerationFactor(configuration.accelerationFactor)
         }
@@ -400,13 +431,112 @@ enum FanControlPolicy {
         }
         let start = Double(threshold)
         let isActive = previousLevel != nil
-            ? temperature > start - curveHysteresis
+            ? temperature > start - sensorHysteresis
             : temperature > start
         guard isActive else { return .belowThreshold }
         let span = max(1, Double(emergencyTemperature) - start)
         let fraction = min(1, max(0, (temperature - start) / span))
         return .cooling(steppedCoolingLevel(
             fromFraction: adjustedFraction(fraction, factor: accelerationFactor)))
+    }
+
+    static func nextCurvePoint(for points: [FanControlCurvePoint]) -> FanControlCurvePoint? {
+        guard points.count < maximumCurvePointCount,
+              let first = points.first,
+              let last = points.last else { return nil }
+        var best: (index: Int, gap: Int)?
+        for index in 1..<points.count {
+            let gap = points[index].temperature - points[index - 1].temperature
+            if gap > 1, gap > (best?.gap ?? 0) { best = (index, gap) }
+        }
+        if let best {
+            let lower = points[best.index - 1]
+            let upper = points[best.index]
+            let temperature = lower.temperature + best.gap / 2
+            let rawLevel = Double(lower.coolingLevel + upper.coolingLevel) / 2
+            let level = Int((rawLevel / Double(coolingLevelStep)).rounded())
+                * coolingLevelStep
+            return FanControlCurvePoint(temperature: temperature, coolingLevel: level)
+        }
+        if last.temperature < maximumCurveTemperature {
+            return FanControlCurvePoint(
+                temperature: min(maximumCurveTemperature, last.temperature + 10),
+                coolingLevel: last.coolingLevel
+            )
+        }
+        if first.temperature > minimumCurveTemperature {
+            return FanControlCurvePoint(
+                temperature: max(minimumCurveTemperature, first.temperature - 10),
+                coolingLevel: first.coolingLevel
+            )
+        }
+        return nil
+    }
+
+    static func addingCurvePoint(to points: [FanControlCurvePoint]) -> [FanControlCurvePoint]? {
+        guard let point = nextCurvePoint(for: points) else { return nil }
+        var updated = points
+        updated.append(point)
+        updated.sort { $0.temperature < $1.temperature }
+        guard validCurve(FanControlCurve(sensor: .hottestSoC, points: updated)) else { return nil }
+        return updated
+    }
+
+    static func addingCurvePoint(to points: [FanControlCurvePoint],
+                                 at temperature: Int) -> [FanControlCurvePoint]? {
+        guard points.count < maximumCurvePointCount,
+              let index = points.firstIndex(where: { $0.temperature > temperature }),
+              index > 0 else { return nil }
+        let lower = points[index - 1]
+        let upper = points[index]
+        guard lower.temperature < temperature else { return nil }
+
+        let progress = Double(temperature - lower.temperature)
+            / Double(upper.temperature - lower.temperature)
+        let level = Double(lower.coolingLevel) + Double(upper.coolingLevel - lower.coolingLevel) * progress
+        let steppedLevel = Int((level / Double(coolingLevelStep)).rounded()) * coolingLevelStep
+        var updated = points
+        updated.insert(FanControlCurvePoint(temperature: temperature, coolingLevel: steppedLevel), at: index)
+        return updated
+    }
+
+    static func curveCoolingLevel(curves: [FanControlCurve],
+                                  temperatures: [FanControlTemperatureReading],
+                                  gpuPoweredDown: Bool = false,
+                                  previousLevel: Int? = nil) -> Int? {
+        guard let requested = evaluatedCurveCoolingLevel(curves: curves,
+                                                         temperatures: temperatures,
+                                                         gpuPoweredDown: gpuPoweredDown) else { return nil }
+        guard let previousLevel, requested < previousLevel else { return requested }
+        let warmerReadings = temperatures.map {
+            FanControlTemperatureReading(source: $0.source,
+                                         celsius: $0.celsius + curveHysteresis)
+        }
+        guard let held = evaluatedCurveCoolingLevel(curves: curves,
+                                                    temperatures: warmerReadings,
+                                                    gpuPoweredDown: gpuPoweredDown) else { return nil }
+        return min(previousLevel, max(requested, held))
+    }
+
+    private static func evaluatedCurveCoolingLevel(curves: [FanControlCurve],
+                                                   temperatures: [FanControlTemperatureReading],
+                                                   gpuPoweredDown: Bool) -> Int? {
+        guard validCurves(curves) else { return nil }
+        let values = Dictionary(temperatures.map { ($0.source, $0.celsius) },
+                                uniquingKeysWith: { _, newest in newest })
+        var levels: [Int] = []
+        for curve in curves {
+            if curve.sensor == .hottestGPU, gpuPoweredDown, values[.hottestGPU] == nil {
+                levels.append(curve.points[0].coolingLevel)
+                continue
+            }
+            guard let temperature = values[curve.sensor], validTemperature(temperature) else {
+                return nil
+            }
+            levels.append(interpolatedCoolingLevel(points: curve.points,
+                                                   temperature: temperature))
+        }
+        return levels.max()
     }
 
     static func shouldTakeOver(level: Int, fans: [FanControlFanReading]) -> Bool {
@@ -580,6 +710,21 @@ enum FanControlPolicy {
         value.isFinite && value >= 1 && value < 125
     }
 
+    /// On MacBookPro18,3 these four keys reported 0.0 and 9.2 °C (to one
+    /// decimal place) during GPU sleep. Other M1 layouts can return zeros
+    /// when no working GPU sensor is available.
+    static func gpuIsPoweredDown(modelIdentifier: String?,
+                                 readings: [(key: String, value: Double?)]) -> Bool {
+        guard modelIdentifier == "MacBookPro18,3", readings.count == 4 else { return false }
+        let answers = readings.compactMap { reading in
+            reading.value.map { (reading.key, $0) }
+        }
+        let values = Dictionary(answers, uniquingKeysWith: { _, latest in latest })
+        guard values["Tg04"] == 0, values["Tg0C"] == 0,
+              let tg05 = values["Tg05"], let tg0D = values["Tg0D"] else { return false }
+        return (tg05 * 10).rounded() == 92 && (tg0D * 10).rounded() == 92
+    }
+
     static func aggregatedTemperatures(
         cpuReadings: [(key: String, value: Double)],
         gpuReadings: [Double],
@@ -735,5 +880,66 @@ enum SMCValueCodec {
         default:
             return nil
         }
+    }
+}
+
+// Per-session state. The helper creates a fresh instance before taking over
+// and never carries a previous controller's floor across a system handoff.
+struct SensorFanSession {
+    var floor = 0
+    var started: TimeInterval?
+    var lastChange: TimeInterval?
+    var downSince: TimeInterval?
+    var smoothed: Double?
+    var release = false
+
+    mutating func level(_ configuration: FanControlConfiguration,
+                        sample: FanControlTemperatureSample, battery: Double?,
+                        thermal: ProcessInfo.ThermalState, now: TimeInterval,
+                        current: Int?) -> Int? {
+        let safety = FanControlPolicy.safetyCoolingLevel(temperatures: sample.readings,
+                                                         batteryTemperature: battery,
+                                                         thermalState: thermal)
+        release = false
+        if configuration.mode == .manual { return max(configuration.manualLevel, safety) }
+        guard configuration.curves.isEmpty else {
+            return FanControlPolicy.curveCoolingLevel(curves: configuration.curves,
+                                                       temperatures: sample.readings,
+                                                       gpuPoweredDown: sample.gpuPoweredDown,
+                                                       previousLevel: current)
+        }
+        guard let raw = sample.readings.first(where: { $0.source == configuration.sensor })?.celsius,
+              FanControlPolicy.validTemperature(raw) else {
+            if configuration.sensor == .hottestGPU && sample.gpuPoweredDown {
+                release = true
+                return current
+            }
+            return nil
+        }
+        let filtered = FanControlPolicy.smoothedTemperature(previous: smoothed, sample: raw)
+        smoothed = filtered
+        let temperature = raw >= Double(FanControlPolicy.emergencyTemperature) ? raw : filtered
+        let requested: Int
+        switch FanControlPolicy.curveDemand(sensor: configuration.sensor, threshold: configuration.threshold,
+                accelerationFactor: configuration.accelerationFactor,
+                temperatures: [.init(source: configuration.sensor, celsius: temperature)], previousLevel: current) {
+        case .unavailable: return nil
+        case .belowThreshold:
+            guard current != nil else { return nil }
+            requested = 0
+        case .cooling(let value): requested = value
+        }
+        let demand = max(requested, safety)
+        guard let current else { return max(demand, floor) }
+        if FanControlPolicy.curveHoldElapsed(startedAt: started, now: now),
+           demand == 0 || FanControlPolicy.shouldHandBack(requestedLevel: demand, floorLevel: floor) {
+            release = true
+            return current
+        }
+        let next = FanControlPolicy.nextCoolingLevel(current: current, desired: max(floor, demand),
+            now: now, lastChangeAt: lastChange, stepDownCandidateSince: downSince, urgent: safety > current)
+        downSince = next.stepDownCandidateSince
+        if next.level != current { lastChange = now }
+        return next.level
     }
 }

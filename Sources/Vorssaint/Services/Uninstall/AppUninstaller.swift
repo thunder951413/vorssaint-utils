@@ -60,13 +60,19 @@ final class AppUninstaller: ObservableObject {
     @Published private(set) var phase: Phase = .empty
     @Published private(set) var target: Target?
     @Published private(set) var homebrewPackage: HomebrewPackage?
+    @Published private(set) var homebrewCheckFailed = false
+    /// The app the last selection turned down, so the empty state can say
+    /// why instead of springing back in silence (#1582). An accepted
+    /// selection or a reset clears it.
+    @Published private(set) var refusal: UninstallerSupport.RefusedApp?
     @Published var items: [Leftover] = []
     private var allowedRemovalPaths = Set<String>()
-    private var targetFileIdentity: UninstallerSupport.FileIdentity?
-    private var targetInfoIdentity: UninstallerSupport.FileIdentity?
+    private var targetSelection: UninstallerSupport.Selection?
+    private var targetTrashMove: UninstallerSupport.TrashMove?
     private var homebrewRemovalSize: Int64 = 0
     private var homebrewRemovedApplication = false
     private var homebrewRemovalObservation: AnyCancellable?
+    private var scanCancellation: UninstallerSupport.ScanCancellation?
 
     private struct ScanCandidate {
         let url: URL
@@ -94,60 +100,161 @@ final class AppUninstaller: ObservableObject {
             && status.isActive
     }
 
+    /// An unsolicited offer must not replace a checklist the person is using.
+    func canOfferTrashCleanup(of move: UninstallerSupport.TrashMove) -> Bool {
+        switch phase {
+        case .empty, .done:
+            return targetSelection?.identity != move.selection.identity && Self.trashMoveIsCurrent(move)
+        case .scanning, .results, .removing:
+            return false
+        }
+    }
+
+    private static func trashMoveIsCurrent(_ move: UninstallerSupport.TrashMove) -> Bool {
+        let id = move.selection.bundleID
+        return move.isLastCopy(registered: NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id),
+                               running: !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty,
+                               home: FileManager.default.homeDirectoryForCurrentUser)
+    }
+
     var isRemoving: Bool {
         phase == .removing || isRemovingWithHomebrew
+    }
+
+    var canRemoveSelected: Bool {
+        phase == .results && !isRemoving && !homebrewCheckFailed
+            && items.contains(where: \.include)
+    }
+
+    /// What the Homebrew confirmation showed, since the panel, Settings and the
+    /// command bar share this uninstaller and can change it while it is open.
+    struct HomebrewRemovalConfirmation {
+        let package: HomebrewPackage
+        let targetURL: URL
+        let selectedIDs: Set<UUID>
+    }
+
+    var homebrewRemovalConfirmation: HomebrewRemovalConfirmation? {
+        guard canRemoveSelected,
+              let package = selectedHomebrewPackage, let target else { return nil }
+        return HomebrewRemovalConfirmation(package: package, targetURL: target.url,
+                                           selectedIDs: Set(items.filter(\.include).map(\.id)))
     }
 
     // MARK: - Selection & scan
 
     /// Reads an app bundle and starts scanning for its leftovers.
     @discardableResult
-    func select(appURL: URL) -> Bool {
+    func select(appURL: URL, trashMove: UninstallerSupport.TrashMove? = nil) -> Bool {
         guard !isRemoving else { return false }
-        guard let bundle = Bundle(url: appURL) else { return false }
-        // System apps are SIP-protected and their support data is live OS
-        // state; removing either would be wrong, so refuse the selection.
-        guard !InstalledApps.isSystemApplication(at: appURL) else { return false }
-        // Only a verified bundle identifier becomes a path component. A
-        // display name is presentation only and can never claim user data.
-        guard let bundleID = UninstallerSupport.verifiedBundleID(bundle.bundleIdentifier) else { return false }
-        let selectedURL = appURL.standardizedFileURL
-        guard selectedURL == selectedURL.resolvingSymlinksInPath() else { return false }
-        guard selectedURL != Bundle.main.bundleURL.standardizedFileURL else { return false }
-        guard !UninstallerSupport.isSymbolicLink(appURL) else { return false }
-        guard let selectedIdentity = UninstallerSupport.fileIdentity(at: selectedURL) else { return false }
-        let infoURL = selectedURL.appendingPathComponent("Contents/Info.plist")
-        guard let selectedInfoIdentity = UninstallerSupport.fileIdentity(at: infoURL),
-              UninstallerSupport.removalPathIsSafe(infoURL, within: selectedURL) else { return false }
-        var name = FileManager.default.displayName(atPath: appURL.path)
-        if name.hasSuffix(".app") { name.removeLast(4) }
+        let selection: UninstallerSupport.Selection
+        switch UninstallerSupport.evaluate(appURL) {
+        case let .success(accepted):
+            selection = accepted
+        case let .failure(reason):
+            refusal = UninstallerSupport.RefusedApp(name: UninstallerSupport.appName(at: appURL),
+                                                    refusal: reason)
+            return false
+        }
+        refusal = nil
+        let bundleID = selection.bundleID
+        let selectedURL = selection.url
+        let name = UninstallerSupport.appName(at: appURL)
+        let isTrashed = UninstallerSupport.isInTrash(selectedURL, home: FileManager.default.homeDirectoryForCurrentUser)
+        if isTrashed || trashMove != nil {
+            guard let trashMove, trashMove.selection == selection,
+                  HomebrewManager.shared.operation == nil, Self.trashMoveIsCurrent(trashMove) else {
+                refusal = UninstallerSupport.RefusedApp(name: name, refusal: .unverifiedTrashMove)
+                return false
+            }
+        }
         let icon = NSWorkspace.shared.icon(forFile: appURL.path)
 
         target = Target(name: name, bundleID: bundleID, url: selectedURL, icon: icon)
-        targetFileIdentity = selectedIdentity
-        targetInfoIdentity = selectedInfoIdentity
+        targetSelection = selection
+        targetTrashMove = trashMove
         homebrewPackage = nil
+        homebrewCheckFailed = false
         homebrewRemovalSize = 0
         homebrewRemovedApplication = false
         homebrewRemovalObservation?.cancel()
         homebrewRemovalObservation = nil
         items = []
         allowedRemovalPaths = []
+        // A new selection supersedes any scan still running, even for the
+        // same app, so only this scan can deliver results.
+        scanCancellation?.cancel()
+        let cancellation = UninstallerSupport.ScanCancellation()
+        scanCancellation = cancellation
         phase = .scanning
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        // Homebrew takes about as long to answer as the scan, so both start
+        // now and the results show once each has finished, in either order.
+        // Both callbacks run on the main queue, so these need no lock.
+        var scanned: [Leftover]?
+        var ownership: Result<HomebrewPackage?, HomebrewOwnershipError>?
+        let deliverWhenReady = { [weak self] in
+            // Drop the result if the user picked a different app (or reset)
+            // while this scan was running — never show A's files under B.
+            guard let self, let found = scanned, let result = ownership,
+                  !cancellation.isCancelled,
+                  self.phase == .scanning, self.target?.url == selectedURL else { return }
+            guard selection.isCurrent else {
+                self.reset()
+                return
+            }
+            if let trashMove {
+                guard Self.trashMoveIsCurrent(trashMove),
+                      HomebrewManager.shared.operation == nil else {
+                    self.reset()
+                    self.refusal = UninstallerSupport.RefusedApp(name: name, refusal: .unverifiedTrashMove)
+                    return
+                }
+                // A cask still owning the original installation path may be
+                // updating or waiting to reinstall its app. Keep its data.
+                if case .success(.some) = result {
+                    self.reset()
+                    self.refusal = UninstallerSupport.RefusedApp(name: name, refusal: .unverifiedTrashMove)
+                    return
+                }
+            }
+            self.items = found
+            switch result {
+            case let .success(package):
+                self.homebrewPackage = package
+                self.homebrewCheckFailed = false
+            case .failure:
+                self.homebrewPackage = nil
+                self.homebrewCheckFailed = true
+            }
+            self.allowedRemovalPaths = Set(found.map { $0.url.standardizedFileURL.path })
+            self.scanCancellation = nil
+            self.phase = .results
+        }
+        HomebrewManager.shared.packageManagingApplication(at: trashMove?.originalURL ?? selectedURL) { result in
+            ownership = result
+            deliverWhenReady()
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard !cancellation.isCancelled else { return }
             let ownedBundleIDs = Self.allBundleIDs(in: selectedURL, fm: .default)
-            let mayClaimSharedData = UninstallerSupport.applicationIsInTrustedInstallRoot(
+            let trusted = trashMove != nil || UninstallerSupport.applicationIsInTrustedInstallRoot(
                 selectedURL, home: FileManager.default.homeDirectoryForCurrentUser)
-            let knownApplications = mayClaimSharedData
+            let knownApplications = trusted
                 ? Self.knownApplicationURLs(candidateBundleIDs: ownedBundleIDs)
                 : []
             let knownApplicationIDs = Self.applicationBundleIdentifiers(in: knownApplications)
+            // If the primary app survives, even an old exclusive helper must
+            // not claim its live parent's profile through a display-name match.
+            let mayClaimSharedData = trusted && UninstallerSupport.sharedDataIsExclusive(
+                selectedURL: selectedURL, bundleID: bundleID, knownApplications: knownApplicationIDs)
             let exclusiveBundleIDs = mayClaimSharedData
                 ? Self.exclusiveOwnedBundleIDs(
                     in: selectedURL, candidates: ownedBundleIDs,
                     knownApplicationIDs: knownApplicationIDs)
                 : []
+            guard !cancellation.isCancelled else { return }
             let signing = Self.signingIdentity(in: selectedURL, requireValidSignature: true)
             let exclusiveGroupIDs = mayClaimSharedData
                 ? Self.exclusiveGroupIDs(
@@ -158,30 +265,12 @@ final class AppUninstaller: ObservableObject {
                                      primaryBundleID: bundleID,
                                      exclusiveBundleIDs: exclusiveBundleIDs,
                                      teamIDs: signing.teamIDs,
-                                     exclusiveGroupIDs: exclusiveGroupIDs)
+                                     exclusiveGroupIDs: exclusiveGroupIDs,
+                                     cancellation: cancellation)
+            guard !cancellation.isCancelled else { return }
             DispatchQueue.main.async {
-                guard let self, self.phase == .scanning, self.target?.url == selectedURL else { return }
-                guard Self.applicationIdentityMatches(
-                    selectedURL, appIdentity: selectedIdentity,
-                    infoIdentity: selectedInfoIdentity) else {
-                    self.reset()
-                    return
-                }
-                HomebrewManager.shared.packageManagingApplication(at: selectedURL) { [weak self] package in
-                    // Drop the result if the user picked a different app (or reset)
-                    // while this scan was running — never show A's files under B.
-                    guard let self, self.phase == .scanning, self.target?.url == selectedURL else { return }
-                    guard Self.applicationIdentityMatches(
-                        selectedURL, appIdentity: selectedIdentity,
-                        infoIdentity: selectedInfoIdentity) else {
-                        self.reset()
-                        return
-                    }
-                    self.items = found
-                    self.homebrewPackage = package
-                    self.allowedRemovalPaths = Set(found.map { $0.url.standardizedFileURL.path })
-                    self.phase = .results
-                }
+                scanned = found
+                deliverWhenReady()
             }
         }
         return true
@@ -193,12 +282,42 @@ final class AppUninstaller: ObservableObject {
         items[index].include = include
     }
 
+    /// What the select-all checkbox above the results shows for the rows.
+    var bulkSelection: UninstallerSupport.BulkSelection {
+        UninstallerSupport.BulkSelection(included: items.filter(\.include).count, total: items.count)
+    }
+
+    /// Checks or clears every detected file at once. Like a single row, it
+    /// refuses to change a removal that already started.
+    func setAllIncluded(_ include: Bool) {
+        guard !isRemoving else { return }
+        var updated = items
+        for index in updated.indices {
+            updated[index].include = include
+        }
+        items = updated
+    }
+
+    func retryHomebrewCheck() {
+        guard phase == .results, homebrewCheckFailed, let target else { return }
+        select(appURL: target.url, trashMove: targetTrashMove)
+    }
+
+    /// Drops the refusal note, for an uninstaller view that opens or closes.
+    func clearRefusal() {
+        refusal = nil
+    }
+
     func reset() {
         guard !isRemoving else { return }
+        refusal = nil
+        scanCancellation?.cancel()
+        scanCancellation = nil
         target = nil
-        targetFileIdentity = nil
-        targetInfoIdentity = nil
+        targetSelection = nil
+        targetTrashMove = nil
         homebrewPackage = nil
+        homebrewCheckFailed = false
         homebrewRemovalSize = 0
         homebrewRemovedApplication = false
         homebrewRemovalObservation?.cancel()
@@ -211,14 +330,46 @@ final class AppUninstaller: ObservableObject {
     // MARK: - Removal
 
     func removeSelected() {
-        guard phase == .results, !isRemoving else { return }
+        guard canRemoveSelected, selectedHomebrewPackage == nil else { return }
         let chosen = items.filter(\.include)
-        guard !chosen.isEmpty else { return }
+        guard !chosen.isEmpty, let selection = targetSelection else { return }
+        if let move = targetTrashMove {
+            guard HomebrewManager.shared.operation == nil, Self.trashMoveIsCurrent(move) else {
+                phase = .done(freed: 0, failed: chosen)
+                return
+            }
+            // The rename has no author. During a non-atomic update the install
+            // path can still be empty, just as it is after an uninstall.
+            let alert = NSAlert()
+            alert.messageText = target?.name ?? move.selection.url.lastPathComponent
+            alert.informativeText = L10n.shared.s.uninstallerConfirmTrashCleanup
+            alert.addButton(withTitle: L10n.shared.s.uninstallerCancel)
+            alert.addButton(withTitle: L10n.shared.s.uninstallerRemove)
+            guard alert.runModal() == .alertSecondButtonReturn,
+                  canRemoveSelected, targetTrashMove == move, items.filter(\.include) == chosen else { return }
+            phase = .removing
+            HomebrewManager.shared.packageManagingApplication(at: move.originalURL) { [weak self] result in
+                guard let self else { return }
+                guard case .success(nil) = result, HomebrewManager.shared.operation == nil,
+                      Self.trashMoveIsCurrent(move) else {
+                    self.phase = .done(freed: 0, failed: chosen)
+                    return
+                }
+                self.remove(chosen, selection: selection, trashMove: move)
+            }
+            return
+        }
         phase = .removing
+        remove(chosen, selection: selection, trashMove: nil)
+    }
 
+    private func remove(_ chosen: [Leftover], selection: UninstallerSupport.Selection,
+                        trashMove: UninstallerSupport.TrashMove?) {
+        let targetURL = selection.url
+        let targetBundleID = selection.bundleID
         // Quit the app and any background app embedded inside it before the
         // bundle moves. Embedded helpers do not always share the main bundle ID.
-        if let targetURL = target?.url {
+        if trashMove == nil, selection.isCurrent {
             for app in NSWorkspace.shared.runningApplications where
                 app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == targetURL
                 || UninstallerSupport.isNestedBundle(app.bundleURL, in: targetURL) {
@@ -227,9 +378,6 @@ final class AppUninstaller: ObservableObject {
         }
 
         let allowedPaths = allowedRemovalPaths
-        let targetURL = target?.url
-        let expectedTargetIdentity = targetFileIdentity
-        let expectedInfoIdentity = targetInfoIdentity
         let candidateBundleIDs = Set(chosen.compactMap(\.ownerBundleID))
         let candidateGroupIDs = Set(chosen.compactMap(\.ownerGroupID))
         let evidenceBundleIDs = Set(chosen.compactMap(\.evidenceBundleID))
@@ -241,34 +389,27 @@ final class AppUninstaller: ObservableObject {
             var freed = alreadyFreed
             var stubborn: [Leftover] = []
             var failed: [Leftover] = []
-            let targetIsOriginal = targetURL.map {
-                Self.applicationIdentityMatches(
-                    $0, appIdentity: expectedTargetIdentity,
-                    infoIdentity: expectedInfoIdentity)
-            } ?? false
+            let targetIsOriginal = selection.isCurrent
             let targetWasRemovedByPackageManager = packageRemovedApplication
-                && targetURL.map { UninstallerSupport.isConfirmedAbsent(at: $0) } == true
-            let mayClaimSharedData = targetIsOriginal || targetWasRemovedByPackageManager
-            let lookupBundleIDs = candidateBundleIDs.union(evidenceBundleIDs)
+                && UninstallerSupport.isConfirmedAbsent(at: targetURL)
+            let mayClaimSharedData = (targetIsOriginal || targetWasRemovedByPackageManager)
+                && (!candidateBundleIDs.isEmpty || !candidateGroupIDs.isEmpty)
+            let lookupBundleIDs = candidateBundleIDs.union(evidenceBundleIDs).union([targetBundleID])
             // Only the shared-data claims below read this roster, and building
             // it opens every installed app. Same gate `select()` already uses.
             let knownApplications = mayClaimSharedData
                 ? Self.knownApplicationURLs(candidateBundleIDs: lookupBundleIDs)
                 : []
             let knownApplicationIDs = Self.applicationBundleIdentifiers(in: knownApplications)
-            let exclusiveBundleIDs = mayClaimSharedData ? targetURL.map {
-                Self.exclusiveOwnedBundleIDs(
-                    in: $0, candidates: candidateBundleIDs,
-                    knownApplicationIDs: knownApplicationIDs,
-                    requiresCurrentOwnership: !targetWasRemovedByPackageManager)
-            } ?? [] : []
-            let exclusiveEvidenceBundleIDs = mayClaimSharedData ? targetURL.map {
-                UninstallerSupport.exclusiveBundleIDs(
-                    evidenceBundleIDs, selectedURL: $0,
-                    knownApplications: knownApplicationIDs)
-            } ?? [] : []
+            let canRemoveData = mayClaimSharedData && UninstallerSupport.sharedDataIsExclusive(
+                selectedURL: targetURL, bundleID: targetBundleID, knownApplications: knownApplicationIDs)
+            let exclusiveBundleIDs = canRemoveData ? Self.exclusiveOwnedBundleIDs(
+                in: targetURL, candidates: candidateBundleIDs, knownApplicationIDs: knownApplicationIDs,
+                requiresCurrentOwnership: !targetWasRemovedByPackageManager) : []
+            let exclusiveEvidenceBundleIDs = canRemoveData ? UninstallerSupport.exclusiveBundleIDs(
+                evidenceBundleIDs, selectedURL: targetURL, knownApplications: knownApplicationIDs) : []
             let currentGroupIDs: Set<String>
-            if targetIsOriginal, let targetURL {
+            if targetIsOriginal && !candidateGroupIDs.isEmpty {
                 currentGroupIDs = Self.signingIdentity(
                     in: targetURL, requireValidSignature: true).groupIDs
                     .intersection(candidateGroupIDs)
@@ -277,11 +418,25 @@ final class AppUninstaller: ObservableObject {
             } else {
                 currentGroupIDs = []
             }
-            let exclusiveGroupIDs = mayClaimSharedData ? targetURL.map {
-                Self.exclusiveGroupIDs(currentGroupIDs, selectedURL: $0,
-                                       knownApplications: knownApplications)
-            } ?? [] : []
+            let exclusiveGroupIDs = canRemoveData ? Self.exclusiveGroupIDs(
+                currentGroupIDs, selectedURL: targetURL, knownApplications: knownApplications) : []
+            var removedTarget = targetWasRemovedByPackageManager
+            func targetAllowsRemoval(of item: Leftover) -> Bool {
+                if let trashMove {
+                    return item.category != .app && Self.trashMoveIsCurrent(trashMove)
+                }
+                // A replacement can arrive during the inventory or between
+                // rows. Only this uninstall's own move can explain an absence.
+                if removedTarget && item.category != .app {
+                    return UninstallerSupport.isConfirmedAbsent(at: targetURL)
+                }
+                return selection.isCurrent
+            }
             for item in chosen {
+                guard targetAllowsRemoval(of: item) else {
+                    failed.append(item)
+                    continue
+                }
                 if item.category != .app {
                     let keepsOwnership: Bool
                     if let groupID = item.ownerGroupID {
@@ -315,11 +470,15 @@ final class AppUninstaller: ObservableObject {
                 }
                 do {
                     try fm.trashItem(at: item.url, resultingItemURL: nil)
+                    if item.category == .app { removedTarget = true }
                     freed += item.size
                 } catch {
                     if UninstallerSupport.isConfirmedAbsent(at: item.url) {
                         freed += item.size
-                    } else if fm.fileExists(atPath: item.url.path) {
+                    } else if trashMove == nil, fm.fileExists(atPath: item.url.path) {
+                        // Finder can wait indefinitely at an admin prompt. Only
+                        // delegate a regular uninstall; a replacement may appear
+                        // while Finder is waiting on a Trash cleanup.
                         stubborn.append(item)
                     } else {
                         failed.append(item)
@@ -333,10 +492,11 @@ final class AppUninstaller: ObservableObject {
             // prompt; afterwards whatever still exists counts as failed.
             if !stubborn.isEmpty {
                 let stillSafe = stubborn.filter {
-                    Self.removalIsStillSafe($0.url,
-                                            expectedIdentity: $0.fileIdentity,
-                                            allowedPaths: allowedPaths,
-                                            targetURL: targetURL)
+                    targetAllowsRemoval(of: $0)
+                        && Self.removalIsStillSafe($0.url,
+                                                   expectedIdentity: $0.fileIdentity,
+                                                   allowedPaths: allowedPaths,
+                                                   targetURL: targetURL)
                 }
                 failed.append(contentsOf: stubborn.filter { item in
                     !stillSafe.contains(where: { $0.id == item.id })
@@ -356,6 +516,9 @@ final class AppUninstaller: ObservableObject {
                 guard let self, self.phase == .removing else { return }
                 self.items = []
                 self.phase = .done(freed: freed, failed: failed)
+                if trashMove == nil {
+                    Self.removeCommandBarState(ofRemovedAppAt: targetURL, bundleID: targetBundleID)
+                }
             }
         }
     }
@@ -363,14 +526,22 @@ final class AppUninstaller: ObservableObject {
     /// After Homebrew has removed its package receipt and app artifact, clean
     /// only the other items the person selected. The app itself is excluded so
     /// this flow never tries to remove the same bundle twice.
-    func removeSelectedWithHomebrew() {
-        guard phase == .results, !isRemoving else { return }
-        guard let package = selectedHomebrewPackage else { return }
+    func removeSelectedWithHomebrew(confirmation: HomebrewRemovalConfirmation) {
+        guard canRemoveSelected,
+              target?.url == confirmation.targetURL,
+              targetSelection?.isCurrent == true,
+              selectedHomebrewPackage?.id == confirmation.package.id,
+              Set(items.filter(\.include).map(\.id)) == confirmation.selectedIDs else {
+            QuickToolHUD.show(icon: "exclamationmark.circle",
+                              message: L10n.shared.s.uninstallerConfirmationExpired)
+            return
+        }
+        let package = confirmation.package
         let manager = HomebrewManager.shared
         guard manager.operation == nil else { return }
-        manager.clearLog()
         homebrewRemovalObservation?.cancel()
         homebrewRemovalObservation = manager.$operationStatus
+            .dropFirst()
             .compactMap { $0 }
             .filter { $0.action == .uninstall && $0.package?.id == package.id }
             .sink { [weak self] status in
@@ -381,7 +552,8 @@ final class AppUninstaller: ObservableObject {
                     self?.finishRemovalAfterHomebrew(package: package)
                 }
             }
-        manager.uninstall(package)
+        manager.uninstall(package, fromUninstaller: true)
+        if manager.operation == nil { homebrewRemovalObservation = nil }
     }
 
     private func finishRemovalAfterHomebrew(package: HomebrewPackage) {
@@ -415,6 +587,29 @@ final class AppUninstaller: ObservableObject {
             removeSelected()
         } else {
             phase = .done(freed: homebrewRemovalSize, failed: [])
+            Self.removeCommandBarState(ofRemovedAppAt: targetURL, bundleID: target?.bundleID)
+        }
+    }
+
+    /// A remaining copy keeps the preferences shared under its bundle ID.
+    /// Only apps with shared preferences need the folder and Spotlight scan;
+    /// path-specific state can go without it, even while the bar is disabled.
+    private static func removeCommandBarState(ofRemovedAppAt url: URL, bundleID: String?) {
+        let bundleIDs: Set<String> = bundleID.map {
+            CommandBarService.shared.hasStoredApplicationState(bundleID: $0) ? [$0] : []
+        } ?? []
+        DispatchQueue.global(qos: .utility).async {
+            guard UninstallerSupport.isConfirmedAbsent(at: url) else { return }
+            let remaining: Set<String> = bundleIDs.isEmpty ? [] : Set(InstalledApps.installedApplications(
+                includeSystemApplications: true,
+                spotlightPaths: CommandBarService.spotlightApplicationPaths())
+                .compactMap(\.bundleID))
+            DispatchQueue.main.async {
+                // A reinstall while the scan was pending must keep its state.
+                guard UninstallerSupport.isConfirmedAbsent(at: url) else { return }
+                CommandBarService.shared.removeApplicationState(
+                    bundleIDs: bundleIDs, urls: [url], remainingBundleIDs: remaining)
+            }
         }
     }
 
@@ -446,21 +641,26 @@ final class AppUninstaller: ObservableObject {
                                 primaryBundleID: String,
                                 exclusiveBundleIDs: Set<String>,
                                 teamIDs: Set<String>,
-                                exclusiveGroupIDs: Set<String>) -> [Leftover] {
+                                exclusiveGroupIDs: Set<String>,
+                                cancellation: UninstallerSupport.ScanCancellation) -> [Leftover] {
         let fm = FileManager.default
         let home = NSHomeDirectory()
-        var paths = [ScanCandidate(url: appURL, category: .app,
+        // The target header already identifies the trashed app. Keep the
+        // bundle out of the checklist, including Select All and space totals.
+        let appAlreadyTrashed = UninstallerSupport.isInTrash(
+            appURL, home: fm.homeDirectoryForCurrentUser)
+        var paths = appAlreadyTrashed ? [] : [ScanCandidate(url: appURL, category: .app,
                                    ownerBundleID: nil, ownerGroupID: nil,
                                    evidenceBundleID: nil,
                                    confidence: .exact, include: true)]
-        let bundle = Bundle(url: appURL)
+        let info = UninstallerSupport.infoDictionary(of: appURL)
         var displayNames = UninstallerSupport.displayNames(
             localizedName: fm.displayName(atPath: appURL.path),
             fileName: appURL.lastPathComponent,
-            bundleName: bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String,
-            bundleDisplayName: bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            bundleName: info?["CFBundleName"] as? String,
+            bundleDisplayName: info?["CFBundleDisplayName"] as? String
         )
-        if let executable = bundle?.object(forInfoDictionaryKey: "CFBundleExecutable") as? String {
+        if let executable = info?["CFBundleExecutable"] as? String {
             displayNames.append(executable)
         }
         let identity = UninstallerSupport.identity(
@@ -472,15 +672,31 @@ final class AppUninstaller: ObservableObject {
         )
         let allowedRoots = scanRoots(home: home)
 
-        for folder in UninstallerSupport.searchFolders(
+        let folders = UninstallerSupport.searchFolders(
             home: URL(fileURLWithPath: home, isDirectory: true),
             darwinCache: darwinUserDirectory(_CS_DARWIN_USER_CACHE_DIR),
             darwinTemp: darwinUserDirectory(_CS_DARWIN_USER_TEMP_DIR)
-        ) {
-            appendMatches(in: folder, identity: identity, fm: fm, into: &paths)
+        )
+        // Each folder is listed and matched on its own, and Spotlight is one
+        // more lookup, so they all run side by side. Matches keep the order
+        // they had one after another: the folders in turn, then Spotlight.
+        var matches = [[ScanCandidate]](repeating: [], count: folders.count + 1)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: folders.count + 1) { index in
+            guard !cancellation.isCancelled else { return }
+            var found: [ScanCandidate] = []
+            if index < folders.count {
+                appendMatches(in: folders[index], identity: identity, fm: FileManager(), into: &found)
+            } else {
+                appendSpotlightMatches(identity: identity, roots: spotlightRoots(home: home),
+                                       fm: FileManager(), into: &found)
+            }
+            lock.lock()
+            matches[index] = found
+            lock.unlock()
         }
-        appendSpotlightMatches(identity: identity, roots: spotlightRoots(home: home),
-                               fm: fm, into: &paths)
+        guard !cancellation.isCancelled else { return [] }
+        paths += matches.joined()
 
         // Last line of defense: nothing outside the scanned roots (or the app
         // bundle itself) may ever reach the removal list.
@@ -497,7 +713,9 @@ final class AppUninstaller: ObservableObject {
         }
         return safe
             .compactMap { candidate -> Leftover? in
-                guard let fileIdentity = UninstallerSupport.fileIdentity(at: candidate.url) else {
+                // Sizing walks every folder found; stop there too.
+                guard !cancellation.isCancelled,
+                      let fileIdentity = UninstallerSupport.fileIdentity(at: candidate.url) else {
                     return nil
                 }
                 return Leftover(url: candidate.url, category: candidate.category,
@@ -507,7 +725,7 @@ final class AppUninstaller: ObservableObject {
                                 evidenceBundleID: candidate.evidenceBundleID,
                                 confidence: candidate.confidence,
                                 fileIdentity: fileIdentity,
-                                include: candidate.include)
+                                include: !appAlreadyTrashed && candidate.include)
             }
             .sorted { ($0.category.sortRank, -$0.size) < ($1.category.sortRank, -$1.size) }
     }
@@ -609,7 +827,7 @@ final class AppUninstaller: ObservableObject {
                 children = dirListings(at: entry, remainingDepth: remainingDepth - 1, fm: fm)
             }
             let bundleIdentifier = packageExtensions.contains(entry.pathExtension.lowercased())
-                ? UninstallerSupport.verifiedBundleID(Bundle(url: entry)?.bundleIdentifier)
+                ? UninstallerSupport.verifiedBundleID(UninstallerSupport.bundleIdentifier(of: entry))
                 : nil
             return UninstallerSupport.DirListing(name: name, children: children,
                                                   bundleIdentifier: bundleIdentifier)
@@ -725,7 +943,6 @@ final class AppUninstaller: ObservableObject {
         for case let url as URL in enumerator {
             let values = try? url.resourceValues(forKeys: keys)
             if values?.isSymbolicLink == true {
-                enumerator.skipDescendants()
                 continue
             }
             guard values?.isDirectory == true,
@@ -760,7 +977,8 @@ final class AppUninstaller: ObservableObject {
     }
 
     private static func knownApplicationURLs(candidateBundleIDs: Set<String>) -> [URL] {
-        var urls = InstalledApps.installedApplications(includeSystemApplications: true).map(\.url)
+        var urls = InstalledApps.installedApplications(
+            includeSystemApplications: true, spotlightPaths: CommandBarService.spotlightApplicationPaths()).map(\.url)
         urls += NSWorkspace.shared.runningApplications.compactMap(\.bundleURL)
         for id in candidateBundleIDs {
             urls += NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id)
@@ -795,10 +1013,19 @@ final class AppUninstaller: ObservableObject {
 
     private static func applicationBundleIdentifiers(in applications: [URL])
         -> [(url: URL, bundleID: String)] {
-        let fm = FileManager.default
-        return applications.flatMap { url in
-            allBundleIDs(in: url, fm: fm).map { (url, $0) }
+        // Walking every installed app's bundle is most of a scan's time.
+        // Each walk is independent, so they run side by side.
+        var bundleIDs = [Set<String>](repeating: [], count: applications.count)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: applications.count) { index in
+            // An extension or login item can change without modifying its
+            // parent's Info.plist. Ownership must include the current children.
+            let ids = allBundleIDs(in: applications[index], fm: FileManager())
+            lock.lock()
+            bundleIDs[index] = ids
+            lock.unlock()
         }
+        return zip(applications, bundleIDs).flatMap { url, ids in ids.map { (url, $0) } }
     }
 
     private static func exclusiveGroupIDs(_ candidates: Set<String>,
@@ -833,21 +1060,9 @@ final class AppUninstaller: ObservableObject {
         return UninstallerSupport.removalPathIsSafe(url, within: root)
     }
 
-    private static func applicationIdentityMatches(
-        _ url: URL,
-        appIdentity: UninstallerSupport.FileIdentity?,
-        infoIdentity: UninstallerSupport.FileIdentity?
-    ) -> Bool {
-        guard let appIdentity, let infoIdentity,
-              UninstallerSupport.fileIdentity(at: url) == appIdentity else { return false }
-        let infoURL = url.appendingPathComponent("Contents/Info.plist")
-        return UninstallerSupport.fileIdentity(at: infoURL) == infoIdentity
-            && UninstallerSupport.removalPathIsSafe(infoURL, within: url)
-    }
-
     private static func allBundleIDs(in appURL: URL, fm: FileManager) -> Set<String> {
         var result = Set<String>()
-        if let primary = UninstallerSupport.verifiedBundleID(Bundle(url: appURL)?.bundleIdentifier) {
+        if let primary = UninstallerSupport.verifiedBundleID(UninstallerSupport.bundleIdentifier(of: appURL)) {
             result.insert(primary)
         }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
@@ -859,12 +1074,11 @@ final class AppUninstaller: ObservableObject {
         for case let url as URL in enumerator {
             let values = try? url.resourceValues(forKeys: keys)
             if values?.isSymbolicLink == true {
-                enumerator.skipDescendants()
                 continue
             }
             guard values?.isDirectory == true,
                   ownedEmbeddedCode(url, in: appURL),
-                  let id = UninstallerSupport.verifiedBundleID(Bundle(url: url)?.bundleIdentifier)
+                  let id = UninstallerSupport.verifiedBundleID(UninstallerSupport.bundleIdentifier(of: url))
             else { continue }
             inspected += 1
             guard inspected <= 256 else { break }
@@ -955,7 +1169,7 @@ final class AppUninstaller: ObservableObject {
         return out
     }
 
-    private static func directorySize(of url: URL, fm: FileManager) -> Int64 {
+    static func directorySize(of url: URL, fm: FileManager) -> Int64 {
         if UninstallerSupport.isSymbolicLink(url) { return fileSize(url) }
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
@@ -967,7 +1181,6 @@ final class AppUninstaller: ObservableObject {
                                           options: [], errorHandler: nil) {
             for case let item as URL in enumerator {
                 if UninstallerSupport.isSymbolicLink(item) {
-                    enumerator.skipDescendants()
                     continue
                 }
                 total += fileSize(item)

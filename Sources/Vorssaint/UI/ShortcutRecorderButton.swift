@@ -26,6 +26,8 @@ struct ShortcutRecorderButton: NSViewRepresentable {
     /// For local shortcuts whose typed character also depends on Caps Lock.
     /// When supplied, this handles capture instead of the ordinary callback.
     var captureWithFlagsAction: ((GlobalShortcut, CGEventFlags) -> Void)? = nil
+    /// Only hold-trigger fields opt into recording a chord without a key.
+    var captureModifiersAction: ((GlobalShortcutModifiers) -> Void)? = nil
     let invalidAction: () -> Void
     let captureAction: (GlobalShortcut) -> Void
 
@@ -78,6 +80,7 @@ struct ShortcutRecorderButton: NSViewRepresentable {
         button.notCapturedAction = notCapturedAction
         button.recordingChanged = recordingChanged
         button.captureWithFlagsAction = captureWithFlagsAction
+        button.captureModifiersAction = captureModifiersAction
         button.invalidAction = invalidAction
         button.captureAction = captureAction
         button.isEnabled = isEnabled
@@ -94,6 +97,8 @@ final class RecorderButton: NSButton {
     var notCapturedAction: (() -> Void)?
     var recordingChanged: ((Bool) -> Void)?
     var captureWithFlagsAction: ((GlobalShortcut, CGEventFlags) -> Void)?
+    var captureModifiersAction: ((GlobalShortcutModifiers) -> Void)?
+    private var modifierRecording = ModifierShortcutRecording()
     var invalidAction: (() -> Void)?
     var captureAction: ((GlobalShortcut) -> Void)?
     private var isRecording = false
@@ -133,6 +138,7 @@ final class RecorderButton: NSButton {
         }
         isRecording = true
         awaitingKeyForHeldModifiers = false
+        modifierRecording = ModifierShortcutRecording()
         ShortcutCapture.begin()
         // The tap keeps the typed combination to the field: without it, a
         // combination the system or another app answers to performs that
@@ -190,6 +196,23 @@ final class RecorderButton: NSButton {
             return
         }
         let modifiers = GlobalShortcutModifiers(eventFlags: event.modifierFlags)
+        if let captureModifiersAction {
+            let unsupported = event.modifierFlags.contains(.function)
+            let captured = modifierRecording.flagsChanged(modifiers, hasUnsupportedModifier: unsupported)
+            if unsupported {
+                invalidAction?()
+                return
+            }
+            if let captured {
+                guard captured.isValidWindowDirectionalTrigger else {
+                    invalidAction?()
+                    return
+                }
+                stopRecording()
+                captureModifiersAction(captured)
+            }
+            return
+        }
         if modifiers.hasPrimaryModifier {
             awaitingKeyForHeldModifiers = true
         } else if modifiers.isEmpty, awaitingKeyForHeldModifiers {
@@ -220,6 +243,7 @@ final class RecorderButton: NSButton {
                                     flags: CGEventFlags) {
         // A key arrived, so the modifiers being held did produce something.
         awaitingKeyForHeldModifiers = false
+        modifierRecording.keyPressed()
 
         if keyCode == Int64(kVK_Escape), !modifiers.hasPrimaryModifier {
             stopRecording()
@@ -293,6 +317,7 @@ struct ShortcutPreferenceRow: View {
     private let showsSuperKeyAlternative: Bool
     private let superKeyModifiers: GlobalShortcutModifiers
     private let includeInactiveConflicts: Bool
+    private let reservesClearButtonSpace: Bool
     private let onChange: () -> Void
     private let additionalConflict: (GlobalShortcut) -> String?
     @AppStorage private var rawValue: String
@@ -310,6 +335,7 @@ struct ShortcutPreferenceRow: View {
          showsSuperKeyAlternative: Bool = false,
          superKeyModifiers: GlobalShortcutModifiers = .validMask,
          includeInactiveConflicts: Bool = false,
+         reservesClearButtonSpace: Bool = false,
          additionalConflict: @escaping (GlobalShortcut) -> String? = { _ in nil },
          onChange: @escaping () -> Void) {
         self.role = role
@@ -322,6 +348,7 @@ struct ShortcutPreferenceRow: View {
         self.showsSuperKeyAlternative = showsSuperKeyAlternative
         self.superKeyModifiers = superKeyModifiers
         self.includeInactiveConflicts = includeInactiveConflicts
+        self.reservesClearButtonSpace = reservesClearButtonSpace
         self.additionalConflict = additionalConflict
         self.onChange = onChange
         _rawValue = AppStorage(wrappedValue: role.defaultShortcut.storageValue, role.storageKey)
@@ -341,6 +368,9 @@ struct ShortcutPreferenceRow: View {
                         ShortcutRecorderButton(shortcut: pendingTakeOver ?? shortcut,
                                                isEnabled: isEnabled,
                                                waitingTitle: l10n.s.shortcutPressKeys,
+                                               emptyTitle: role.supportsClearing && assignedShortcut == nil
+                                                   && pendingTakeOver == nil ? l10n.s.shortcutNone : nil,
+                                               clearAction: role.supportsClearing ? clear : nil,
                                                notCapturedAction: { errorText = l10n.s.shortcutNotCaptured },
                                                recordingChanged: { recording in
                                                    isRecording = recording
@@ -355,14 +385,25 @@ struct ShortcutPreferenceRow: View {
                                                captureAction: save)
                             .frame(width: 108)
                             .disabled(!isEnabled)
-                        Button(l10n.s.shortcutReset) {
-                            rawValue = role.defaultShortcut.storageValue
-                            errorText = nil
-                            pendingTakeOver = nil
-                            SystemShortcutTakeover.setTakeOver(role.storageKey, false)
-                            onChange()
+                        if role.supportsClearing {
+                            Button(action: clear) {
+                                Image(systemName: "xmark.circle.fill")
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!isEnabled || assignedShortcut == nil)
+                            .help(l10n.s.shortcutClear)
+                            .accessibilityLabel(l10n.s.shortcutClear)
+                        } else if reservesClearButtonSpace {
+                            // Rows beside it have a clear button here; keep the
+                            // recorders in one column.
+                            Image(systemName: "xmark.circle.fill")
+                                .hidden()
+                                .accessibilityHidden(true)
                         }
-                        .disabled(!isEnabled || shortcut == role.defaultShortcut)
+                        Button(l10n.s.shortcutReset, action: reset)
+                        .disabled(!isEnabled || (assignedShortcut == role.defaultShortcut))
                     }
                     if let alternative = superKeyAlternative {
                         Text(String(format: FeatureStrings.shortcuts(l10n.language)
@@ -379,7 +420,7 @@ struct ShortcutPreferenceRow: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
             } else if isRecording {
-                Text(ShortcutRecordingCaption.text(l10n.s, canClear: false))
+                Text(ShortcutRecordingCaption.text(l10n.s, canClear: role.supportsClearing))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -387,7 +428,7 @@ struct ShortcutPreferenceRow: View {
                 SystemShortcutTakeOverOffer(shortcut: pendingTakeOver,
                                             onAccept: {
                                                 rawValue = pendingTakeOver.storageValue
-                                                SystemShortcutTakeover.setTakeOver(role.storageKey, true)
+                                                SystemShortcutTakeover.setTakeOver(role.storageKey, true, shortcut: pendingTakeOver)
                                                 self.pendingTakeOver = nil
                                                 onChange()
                                             },
@@ -404,9 +445,29 @@ struct ShortcutPreferenceRow: View {
         GlobalShortcut(storageValue: rawValue) ?? role.defaultShortcut
     }
 
+    private var assignedShortcut: GlobalShortcut? {
+        role.assignedShortcut(storedValue: { _ in rawValue })
+    }
+
+    private func clear() {
+        guard role.supportsClearing else { return }
+        rawValue = GlobalShortcutRole.clearedShortcutStorageValue
+        errorText = nil
+        pendingTakeOver = nil
+        SystemShortcutTakeover.setTakeOver(role.storageKey, false)
+        onChange()
+    }
+
+    private func reset() {
+        // A cleared combination may now belong to another action. Reset has
+        // to pass the same conflict and macOS takeover checks as a new capture.
+        pendingTakeOver = nil
+        save(role.defaultShortcut)
+    }
+
     private var superKeyAlternative: String? {
-        guard showsSuperKeyAlternative else { return nil }
-        return shortcut.superKeyAlternative(
+        guard showsSuperKeyAlternative, let assignedShortcut else { return nil }
+        return assignedShortcut.superKeyAlternative(
             sourceLabel: FeatureStrings.superKey(l10n.language).sourceLabel(superKey.source),
             superKeyModifiers: superKeyModifiers)
     }
@@ -438,7 +499,7 @@ struct ShortcutPreferenceRow: View {
             shortcut: shortcut,
             conflictsWithMacOS: role.supportsTakeOver
                 && SystemShortcutTakeover.conflictsWithMacOS(shortcut, for: role),
-            takenOver: SystemShortcutTakeover.isTakenOver(role.storageKey),
+            takenOver: SystemShortcutTakeover.isTakenOver(role.storageKey, for: shortcut),
             current: GlobalShortcut(storageValue: rawValue)) {
         case .offer:
             pendingTakeOver = shortcut

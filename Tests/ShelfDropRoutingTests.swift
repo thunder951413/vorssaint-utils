@@ -16,6 +16,7 @@ enum ShelfDropRoutingContract {
         static var visibleModules: [NotchModule] = [.files]
         static func isEnabled() -> Bool { enabled }
         static func modules() -> [NotchModule] { visibleModules }
+        static func showsFiles() -> Bool { isEnabled() && modules().contains(.files) }
     }
     enum UserDefaults {
         static var standard = Store()
@@ -48,21 +49,27 @@ enum ShelfDropRoutingContract {
             deliveredItems = additions
             return accepts
         }
+        var interactionNotes = 0
         func dockDidAccept() { dockCompletions += 1 }
+        func noteInteraction() { interactionNotes += 1 }
     }
     class NotchState {
-        var acceptsSystemFeedback = true
+        var acceptsUserInteraction = true
         var captureControls: Int?
         var modules: [NotchModule] = [.files]
         var heldDrag = true
         var dragPlaceholder = true
+        weak var directMediaDropWorkspace: AnyObject?
         var choosingFileDropDestination = false
         var targetsMediaDrop = false
         var pinned = false
         var geometry = NotchGeometry(screen: CGRect(x: 0, y: 0, width: 1440, height: 900), safeAreaTop: 32, cameraWidth: 180)
+        var expandedGeometry: NotchGeometry { geometry }
         var surfaceSize: CGSize { geometry.expandedSize(module: .files) }
         var opened: [NotchModule] = []
+        var reactions: [NotchMascotReaction] = []
         func refreshPresentation() {}
+        func reactMascot(_ reaction: NotchMascotReaction, patience: TimeInterval = 8) { reactions.append(reaction) }
         func open(_ module: NotchModule, pinned: Bool = false, takeFocus: Bool = true) {
             opened.append(module)
             if pinned { self.pinned = true }
@@ -107,7 +114,7 @@ enum ShelfDropRoutingTests {
                 let notch = Context.Notch()
                 let canvas = Context.Canvas()
                 canvas.dropActions = Context.NotchFileDropActions(
-                    canAccept: { _ in notch.canAcceptFileDrop }, enter: { _ in },
+                    canAccept: notch.canAcceptFileDrop, enter: { _ in },
                     accept: { notch.accept($0) }, exit: {})
                 suite.expect(canvas.beginDrop(board, localSource: true) == [],
                        "the island leaves internal tile drags to their merge destinations")
@@ -125,6 +132,8 @@ enum ShelfDropRoutingTests {
                 suite.expect(notch.opened == (accepted ? [.files] : [])
                        && notch.heldDrag == !accepted && notch.dragPlaceholder == !accepted,
                        "only accepted deliveries open files and release the island placeholder")
+                suite.expect(notch.reactions == (accepted ? [.celebrate] : []),
+                       "the companion cheers only a file that landed")
                 suite.expect(!canvas.finishDrop(board), "one gesture cannot deliver twice")
 
                 let dockDrop = Context.NSDraggingInfo(draggingPasteboard: board,
@@ -132,6 +141,16 @@ enum ShelfDropRoutingTests {
                 suite.expect(shelf.accept(draggingInfo: dockDrop) == accepted
                        && shelf.dockCompletions == (accepted ? 1 : 0),
                        "the separate dock keeps its completion behavior through the shared receiver")
+
+                // A promised file is delivered asynchronously; noteInteraction()
+                // has to run at drop time or an edge peek can retract before it arrives.
+                let notesBefore = shelf.interactionNotes
+                let panelDrop = Context.NSDraggingInfo(draggingPasteboard: board,
+                                                      draggingDestinationWindow: Context.Window())
+                suite.expect(shelf.accept(draggingInfo: panelDrop) == accepted
+                       && shelf.interactionNotes == notesBefore + (accepted ? 1 : 0)
+                       && shelf.dockCompletions == (accepted ? 1 : 0),
+                       "an accepted panel drop notes interaction at drop time, before delivery")
             }
         }
         for revoked in 0..<5 {
@@ -143,14 +162,14 @@ enum ShelfDropRoutingTests {
             let notch = Context.Notch()
             let canvas = Context.Canvas()
             canvas.dropActions = Context.NotchFileDropActions(
-                canAccept: { _ in notch.canAcceptFileDrop }, enter: { _ in },
+                canAccept: notch.canAcceptFileDrop, enter: { _ in },
                 accept: { notch.accept($0) }, exit: {})
             _ = canvas.beginDrop(board, localSource: false)
             switch revoked {
             case 0: Context.AppFeature.shelf.isAvailable = false
             case 1: Context.UserDefaults.standard.enabled = false
             case 2: notch.modules = []
-            case 3: notch.acceptsSystemFeedback = false
+            case 3: notch.acceptsUserInteraction = false
             default: notch.captureControls = 1
             }
             suite.expect(!canvas.finishDrop(board) && shelf.promisedAccepts == 0 && notch.opened.isEmpty,
@@ -158,7 +177,55 @@ enum ShelfDropRoutingTests {
         }
         Context.AppFeature.shelf.isAvailable = true
         Context.UserDefaults.standard.enabled = true
+        dropHold(suite, board: board)
         mediaDrops(suite)
+    }
+
+    /// The host keeps the island over Mission Control while a file it accepted
+    /// is over it, and starts its grace when the canvas reports that drop's end.
+    private static func dropHold(_ suite: TestSuite, board: NSPasteboard) {
+        let canvas = Context.Canvas()
+        var ended = 0
+        canvas.fileDropEnded = { ended += 1 }
+        canvas.dropActions = Context.NotchFileDropActions(
+            canAccept: { _ in true }, enter: { _ in }, accept: { _ in true }, exit: {})
+        _ = canvas.beginDrop(board, localSource: true)
+        suite.expect(!canvas.acceptingDrag && ended == 0, "a drag the island refused holds nothing")
+        _ = canvas.beginDrop(board, localSource: false)
+        suite.expect(canvas.acceptingDrag && ended == 0, "an accepted file is held while it stays over the island")
+        canvas.draggingExited(nil)
+        suite.expect(!canvas.acceptingDrag && ended == 1, "a file that leaves the island ends the hold")
+        canvas.draggingExited(nil)
+        suite.expect(ended == 1, "an exit with nothing held reports no end")
+        _ = canvas.beginDrop(board, localSource: false)
+        suite.expect(canvas.finishDrop(board) && !canvas.acceptingDrag && ended == 2,
+                     "a delivered file ends the hold once")
+        _ = canvas.beginDrop(board, localSource: false)
+        let outside = Context.NSDraggingInfo(draggingPasteboard: board, draggingDestinationWindow: nil,
+                                             draggingLocation: CGPoint(x: -10, y: -10))
+        suite.expect(canvas.draggingUpdated(outside) == [] && !canvas.acceptingDrag && ended == 3,
+                     "a file that slips off the silhouette ends the hold")
+        // Only a file still in the hand holds the island: a drag whose end
+        // AppKit never reported must not keep it over a later overview.
+        var exits = 0
+        canvas.dropActions = Context.NotchFileDropActions(
+            canAccept: { _ in true }, enter: { _ in }, accept: { _ in true }, exit: { exits += 1 })
+        _ = canvas.beginDrop(board, localSource: false)
+        canvas.pressedMouseButtons = { 1 }
+        suite.expect(canvas.holdsFileDrop, "an accepted file under a pressed button holds the island")
+        canvas.pressedMouseButtons = { 2 }
+        suite.expect(!canvas.holdsFileDrop, "another button does not stand in for the one dragging the file")
+        canvas.pressedMouseButtons = { 0 }
+        suite.expect(canvas.acceptingDrag && !canvas.holdsFileDrop, "an accepted file no button holds does not hold the island")
+        canvas.pressedMouseButtons = { 1 }
+        let inside = Context.NSDraggingInfo(draggingPasteboard: board, draggingDestinationWindow: nil,
+                                            draggingLocation: CGPoint(x: 10, y: 10))
+        canvas.draggingEnded(inside)
+        suite.expect(!canvas.acceptingDrag && !canvas.holdsFileDrop && ended == 4 && exits == 1,
+                     "a drag that ends with no exit of its own ends the hold")
+        canvas.draggingEnded(inside)
+        suite.expect(ended == 4 && exits == 1, "a drag that ends after its drop or exit reports nothing more")
+        suite.expect(!canvas.holdsFileDrop, "a pressed button holds nothing without an accepted file")
     }
 
     private static func mediaDrops(_ suite: TestSuite) {
@@ -243,7 +310,7 @@ enum ShelfDropRoutingTests {
                 case 4: Context.NotchSupport.visibleModules = []
                 case 5: files.media.state = .running
                 case 6: files.isRunning = true
-                case 7: notch.acceptsSystemFeedback = false
+                case 7: notch.acceptsUserInteraction = false
                 default: notch.captureControls = 1
                 }
                 suite.expect(!notch.accept(board) && files.inputs.isEmpty && Context.ShelfService.shared.ordinaryAccepts == 0,
@@ -310,7 +377,7 @@ enum ShelfDropRoutingTests {
                 let canvas = Context.Canvas()
                 canvas.visibleRect = CGRect(origin: .zero, size: destination.surfaceSize)
                 canvas.dropActions = Context.NotchFileDropActions(
-                    canAccept: { _ in destination.canAcceptFileDrop },
+                    canAccept: destination.canAcceptFileDrop,
                     enter: { destination.beginFileDrop($0) },
                     accept: { destination.accept($0) },
                     exit: { destination.endFileDrop() },

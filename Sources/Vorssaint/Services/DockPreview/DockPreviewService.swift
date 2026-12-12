@@ -33,19 +33,15 @@ final class DockPreviewService: ObservableObject {
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var settingsTimer: Timer?
-    private var dockVisibilityTimer: Timer?
     private let dockAutohideHold = DockAutohideHold()
+    private var dockFrameRestoration: DockPreviewFrameRestoration?
+    private var dockFrameRestorationGeneration = 0
     private var dockHoldObservers: [NSObjectProtocol] = []
     private var dockHoldInputTap: CFMachPort?
     private var dockHoldInputSource: CFRunLoopSource?
-    private var didReattachForSession = false
-    private var reattachGraceFrame: CGRect?
-    /// Where the pointer was when the panel moved out from under it. The grace
-    /// region covers a pointer that has not moved; once this one genuinely
-    /// travels, it is judged against the panel where the panel actually is.
-    private var reattachGraceOrigin: CGPoint?
     private var pendingHover: PendingHover?
     private var pendingHide: DispatchWorkItem?
+    private var previewCaptureTask: Task<Void, Never>?
     private var lastMoveSampledAt: TimeInterval = 0
     private var pendingMove: DispatchWorkItem?
     private var pendingMovePoint: CGPoint?
@@ -205,9 +201,19 @@ final class DockPreviewService: ObservableObject {
 
     func commit(_ item: SwitcherItem) {
         guard windows.contains(item) else { return }
+        let generation = dockFrameRestorationGeneration
+        let restoreFrame = dockFrameRestoration?.restoration(for: item) { [weak self] in
+            self?.isRunning == true && self?.dockFrameRestorationGeneration == generation
+        }
         endSession()
         guard WindowEnumerator.dockPreviewMayActivate(item) else { return }
-        WindowActivator.activate(item)
+        // The app in front keeps the delayed focus handoff settling; it is
+        // not a session source, so minimizing the window later leaves it be.
+        WindowActivator.activate(
+            item,
+            handoffSourcePID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        )
+        restoreFrame?()
     }
 
     func closePreviewPanel() {
@@ -310,7 +316,7 @@ final class DockPreviewService: ObservableObject {
             return
         }
         let pointer = NSEvent.mouseLocation
-        let visibleFrame = (NSScreen.screens.first { $0.frame.contains(pointer) }
+        let visibleFrame = (NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }
             ?? NSScreen.withMouse)?.visibleFrame ?? .zero
         let origin = axPoint(fromAppKit: DockPreviewSupport.dragOrigin(
             pointer: pointer,
@@ -320,7 +326,10 @@ final class DockPreviewService: ObservableObject {
         let moved = WindowActivator.place(item, origin: origin, pointer: pointer)
         endSession()
         if moved {
-            WindowActivator.activate(item)
+            WindowActivator.activate(
+                item,
+                handoffSourcePID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+            )
             WindowActivator.focusPlacedWindow(item)
         }
     }
@@ -519,7 +528,6 @@ final class DockPreviewService: ObservableObject {
             switch currentZone(point: point, axPoint: axPoint) {
             case .panel:
                 hasEnteredPanel = true
-                startDockVisibilityTimerIfNeeded()
                 cancelPendingHide()
                 cancelPendingHover()
             case .openingPath:
@@ -573,7 +581,7 @@ final class DockPreviewService: ObservableObject {
     /// Dock geometry is unknown so detection never silently stops working.
     private func isNearDock(_ point: CGPoint) -> Bool {
         guard let preferences = cachedPreferences else { return true }
-        let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
+        let screen = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) } ?? NSScreen.main
         guard let frame = screen?.frame else { return true }
         let band = DockPreviewSupport.dockProximityBand(tileSize: preferences.hoverTileSize)
         switch preferences.orientation {
@@ -589,22 +597,8 @@ final class DockPreviewService: ObservableObject {
     private func currentZone(point: CGPoint, axPoint: CGPoint) -> Zone {
         if activePanelFrame?.insetBy(dx: -DockPreviewSupport.panelStayMargin,
                                      dy: -DockPreviewSupport.panelStayMargin).contains(point) == true {
-            reattachGraceFrame = nil
             return .panel
         }
-        // The panel moved out from under a pointer that never left it; where it
-        // used to be still counts until the pointer reaches where it is now.
-        if reattachGraceFrame?.insetBy(dx: -DockPreviewSupport.panelStayMargin,
-                                       dy: -DockPreviewSupport.panelStayMargin).contains(point) == true,
-           let origin = reattachGraceOrigin,
-           hypot(point.x - origin.x, point.y - origin.y) <= DockPreviewSupport.reattachGraceTravel {
-            return .panel
-        }
-        // Moving away is an answer: the region the panel vacated stops standing
-        // in for it, so leaving does not have to clear a rectangle that no
-        // longer has a panel in it.
-        reattachGraceFrame = nil
-        reattachGraceOrigin = nil
         // Hit-test the Dock before the corridor so landing on a neighbouring icon
         // hands the session over even where the corridor's margin grazes its edge —
         // but only within the Dock's strip, to keep the AX hit-test off the hot path.
@@ -768,7 +762,11 @@ final class DockPreviewService: ObservableObject {
         })
         selectedWindowID = nil
 
-        WindowPreviewProvider.shared.refreshPreviews(for: list, maxPixelSize: 420 * PreviewSizing.scale) { [weak self] windowID, image in
+        previewCaptureTask?.cancel()
+        previewCaptureTask = WindowPreviewProvider.shared.refreshPreviews(
+            for: list, maxPixelSize: 420 * PreviewSizing.scale,
+            excludedAppsKey: DefaultsKey.windowPreviewExcludedApps
+        ) { [weak self] windowID, image in
             guard let self, self.isVisible, self.windows.contains(where: { $0.previewWindowID == windowID }) else { return }
             self.previews[windowID] = image
         }
@@ -786,9 +784,8 @@ final class DockPreviewService: ObservableObject {
         DockPreviewDragGhost.shared.end()
         cancelPendingHover()
         cancelPendingHide()
-        WindowPreviewProvider.shared.cancel()
-        dockVisibilityTimer?.invalidate()
-        dockVisibilityTimer = nil
+        previewCaptureTask?.cancel()
+        previewCaptureTask = nil
         // Remove the surface before publishing empty content. During a Space
         // transition, an animated dismissal can otherwise carry a blank panel.
         panel?.orderOut(nil)
@@ -809,11 +806,6 @@ final class DockPreviewService: ObservableObject {
         currentSessionPID = nil
         isPinned = false
         activePanelFrame = nil
-        didReattachForSession = false
-        reattachGraceFrame = nil
-        reattachGraceOrigin = nil
-        dockVisibilityTimer?.invalidate()
-        dockVisibilityTimer = nil
         activeCorridor = nil
         activeIconFrame = nil
         activeDockPreferences = nil
@@ -958,6 +950,7 @@ final class DockPreviewService: ObservableObject {
             panelFrame: frame,
             orientation: hit.preferences.orientation
         )
+        // Resizing keeps the opening anchor even after the Dock auto-hides.
         activeIconFrame = hit.iconFrame
         activeDockPreferences = hit.preferences
         orientation = hit.preferences.orientation
@@ -980,17 +973,19 @@ final class DockPreviewService: ObservableObject {
                                                 isPinned: false,
                                                 orientation: preferences.orientation)
         let gap = preferences.autohide ? DockPreviewSupport.autohidePanelGap : DockPreviewSupport.panelGap
-        let dockAnchoredFrame = DockPreviewSupport.panelFrame(anchor: iconFrame,
-                                                              panelSize: size,
-                                                              screenVisibleFrame: screenVisibleFrame,
-                                                              orientation: preferences.orientation,
-                                                              gap: gap)
-        let frame = DockPreviewSupport.resizedPanelFrame(
-            dockAnchoredFrame,
-            didReattachForSession: didReattachForSession,
-            screenVisibleFrame: screenVisibleFrame,
-            orientation: preferences.orientation
-        )
+        var frame = DockPreviewSupport.panelFrame(anchor: iconFrame,
+                                                  panelSize: size,
+                                                  screenVisibleFrame: screenVisibleFrame,
+                                                  orientation: preferences.orientation,
+                                                  gap: gap)
+        // The Dock's work area can expand after it hides. Keep the panel's
+        // Dock-facing edge where it opened, while still fitting the screen.
+        switch preferences.orientation {
+        case .bottom: frame.origin.y = panel.frame.minY
+        case .left: frame.origin.x = panel.frame.minX
+        case .right: frame.origin.x = panel.frame.maxX - frame.width
+        }
+        frame = clampedPanelFrame(frame)
         activePanelFrame = frame
         activeCorridor = DockPreviewSupport.hoverCorridor(
             iconFrame: iconFrame,
@@ -1003,10 +998,13 @@ final class DockPreviewService: ObservableObject {
 
     private func beginDockAutohideHold() {
         guard dockHoldObservers.isEmpty, startDockHoldInputTap() else { return }
+        dockFrameRestorationGeneration &+= 1
+        let frameRestoration = DockPreviewFrameRestoration()
         guard dockAutohideHold.begin() else {
             stopDockHoldInputTap()
             return
         }
+        dockFrameRestoration = frameRestoration
         let workspace = NSWorkspace.shared.notificationCenter
         let events = [NSWorkspace.activeSpaceDidChangeNotification,
                       NSWorkspace.willSleepNotification,
@@ -1023,7 +1021,7 @@ final class DockPreviewService: ObservableObject {
     // has already changed auto-hide, overwriting the user's new choice.
     private func startDockHoldInputTap() -> Bool {
         guard dockHoldInputTap == nil else { return true }
-        guard let tap = CGEvent.tapCreate(
+        guard let tap = MainHandledTap.create(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
@@ -1039,7 +1037,7 @@ final class DockPreviewService: ObservableObject {
         dockHoldInputTap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         dockHoldInputSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        MainHandledTap.serve(source)
         CGEvent.tapEnable(tap: tap, enable: true)
         return true
     }
@@ -1058,11 +1056,8 @@ final class DockPreviewService: ObservableObject {
     private func stopDockHoldInputTap() {
         if let tap = dockHoldInputTap {
             CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
         }
-        if let source = dockHoldInputSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
+        MainHandledTap.retire(dockHoldInputTap, source: dockHoldInputSource)
         dockHoldInputTap = nil
         dockHoldInputSource = nil
     }
@@ -1071,80 +1066,12 @@ final class DockPreviewService: ObservableObject {
         // Restore before invalidating an active input callback: detaching the
         // tap must never let its key reach the system ahead of this write.
         dockAutohideHold.end()
+        dockFrameRestoration = nil
         stopDockHoldInputTap()
         for observer in dockHoldObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         dockHoldObservers.removeAll()
-    }
-
-    /// Keep the original fallback even during an experimental hold: if macOS
-    /// ignores the request or the user re-enables auto-hide, follow the Dock's
-    /// actual visibility rather than leaving the preview floating in mid-air.
-    private func startDockVisibilityTimerIfNeeded() {
-        guard DockPreviewSupport.shouldStartDockVisibilityTimer(
-            hasActiveTimer: dockVisibilityTimer != nil,
-            didReattachForSession: didReattachForSession,
-            autohide: activeDockPreferences?.autohide == true
-        )
-        else { return }
-
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
-            guard let self,
-                  self.isVisible,
-                  self.hasEnteredPanel,
-                  let dockPID = self.dockProcessID()
-            else {
-                timer.invalidate()
-                self?.dockVisibilityTimer = nil
-                return
-            }
-            guard !Self.dockIsRevealed(dockPID: dockPID) else { return }
-            self.reattachPanelToScreenEdge()
-            timer.invalidate()
-            self.dockVisibilityTimer = nil
-        }
-        timer.tolerance = 0.02
-        RunLoop.main.add(timer, forMode: .common)
-        dockVisibilityTimer = timer
-    }
-
-    private func reattachPanelToScreenEdge() {
-        guard let panel,
-              let frame = activePanelFrame,
-              let preferences = activeDockPreferences
-        else { return }
-        didReattachForSession = true
-        let edgeFrame = clampedPanelFrame(DockPreviewSupport.panelFrameWhenDockHidden(
-            frame,
-            screenVisibleFrame: visibleFrameForScreen(containing: frame),
-            orientation: preferences.orientation
-        ))
-        // The pointer is resting on the panel and has not moved, but the panel
-        // is about to slide out from under it by the Dock's thickness — far
-        // more than panelStayMargin. The frame it was resting on keeps counting
-        // as the panel until the pointer reaches the new one, so the preview
-        // this repositioning exists to keep usable does not dismiss itself.
-        reattachGraceFrame = frame
-        reattachGraceOrigin = lastAppKitMousePoint
-        activePanelFrame = edgeFrame
-        // Not animated: this service's event tap is served by the main run
-        // loop, and setFrame(display:animate:) blocks it for the animation's
-        // duration, queueing every mouse event behind a one-shot jump.
-        panel.setFrame(edgeFrame, display: true)
-    }
-
-    /// Whether the Dock's layer-20 strip is currently on screen. With
-    /// auto-hide, WindowServer removes this window from the on-screen list once
-    /// its slide-out completes.
-    private static func dockIsRevealed(dockPID: pid_t) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
-                as? [[String: Any]] else { return true }
-        let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
-        return list.contains { window in
-            (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == dockPID
-                && (window[kCGWindowLayer as String] as? Int) == dockLevel
-        }
     }
 
     private func clampedPanelFrame(_ frame: CGRect) -> CGRect {
@@ -1168,10 +1095,10 @@ final class DockPreviewService: ObservableObject {
     private func ensurePanel() -> NSPanel {
         if let panel { return panel }
 
-        let panel = NSPanel(contentRect: .zero,
-                            styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered,
-                            defer: false)
+        let panel = OverlayPanel(contentRect: .zero,
+                                 styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered,
+                                 defer: false)
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -1211,10 +1138,10 @@ final class DockPreviewService: ObservableObject {
     }
 
     private func makePinnedPanel(for pinned: DockPreviewPinnedPanel) -> NSPanel {
-        let panel = NSPanel(contentRect: .zero,
-                            styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered,
-                            defer: false)
+        let panel = OverlayPanel(contentRect: .zero,
+                                 styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered,
+                                 defer: false)
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -1256,15 +1183,15 @@ final class DockPreviewService: ObservableObject {
               let dockPID = dockProcessID()
         else { return nil }
 
-        var rawElement: AXUIElement?
-        // Resolve only after finding a visible Dock, and reuse the answer
-        // when a pass-through overlay made the ownership check ask first.
-        func hitElement() -> AXUIElement? {
-            if let rawElement { return rawElement }
+        // Asked only when a pass-through overlay covers the Dock, since only
+        // the system-wide element can tell whose it is. Its answer is reused
+        // when it turns out to be the Dock's.
+        var overlayHit: AXUIElement?
+        func systemWideHitProcessID() -> pid_t? {
             guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),
                                                    Float(axPoint.x), Float(axPoint.y),
-                                                   &rawElement) == .success else { return nil }
-            return rawElement
+                                                   &overlayHit) == .success else { return nil }
+            return overlayHit.flatMap { pid(of: $0) }
         }
 
         guard DockClickSupport.dockOwnsPoint(
@@ -1273,33 +1200,60 @@ final class DockPreviewService: ObservableObject {
             dockProcessID: dockPID,
             dockLayer: Int(CGWindowLevelForKey(.dockWindow)),
             ownProcessID: getpid(),
-            accessibilityHitProcessID: { hitElement().flatMap { self.pid(of: $0) } }
-        ), let element = hitElement() else { return nil }
+            accessibilityHitProcessID: systemWideHitProcessID
+        ), let element = overlayHit ?? dockElement(at: axPoint, dockPID: dockPID) else { return nil }
 
-        for candidate in elementAndParents(from: element) {
-            guard pid(of: candidate) == dockPID,
-                  let frame = appKitFrame(of: candidate),
-                  let app = runningApplication(forDockElement: candidate)
+        // Resolving by bundle comes first, for the whole chain. Only a tile
+        // names a process, while the labels below read the same across the
+        // tiles of an app that runs as several processes: letting a label match
+        // answer first would collapse those tiles onto one instance and, by
+        // returning here, keep the tile itself from ever being asked. Taking
+        // the frame from the element that resolved also pins the panel to the
+        // icon rather than to whatever sat under the pointer inside it.
+        let chain = elementAndParents(from: element).filter { pid(of: $0) == dockPID }
+        for candidate in chain {
+            switch DockTileResolver.resolution(forTile: candidate) {
+            case .instance(let app):
+                guard let frame = appKitFrame(of: candidate) else { continue }
+                return DockHit(app: app, iconFrame: frame, preferences: preferences)
+            case .unpaired:
+                return nil
+            case .unknown:
+                continue
+            }
+        }
+        for candidate in chain {
+            guard let frame = appKitFrame(of: candidate),
+                  let app = applicationByLabel(forDockElement: candidate)
             else { continue }
             return DockHit(app: app, iconFrame: frame, preferences: preferences)
         }
         return nil
     }
 
-    private func runningApplication(forDockElement element: AXUIElement) -> NSRunningApplication? {
+    /// The Dock element under the pointer, asked of the Dock alone. The
+    /// system-wide element would ask whichever app owns the window there, and
+    /// the Dock strip's ownership margin reaches over the windows beside it,
+    /// so a hung app next to the Dock stalled the main thread on every move
+    /// until Accessibility gave up on it (issue #3208).
+    private func dockElement(at axPoint: CGPoint, dockPID: pid_t) -> AXUIElement? {
+        let dock = AXUIElementCreateApplication(dockPID)
+        AXUIElementSetMessagingTimeout(dock, DockPreviewSupport.dockHitTimeout)
+        var element: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(dock, Float(axPoint.x), Float(axPoint.y),
+                                               &element) == .success else { return nil }
+        return element
+    }
+
+    /// Last resort for a Dock element whose chain named no bundle at all, or
+    /// named one no running app owns. Labels cannot tell two processes of one
+    /// app apart, so this only ever runs where there is nothing to tell apart.
+    private func applicationByLabel(forDockElement element: AXUIElement) -> NSRunningApplication? {
+        let labels = labelCandidates(from: element)
+        guard !labels.isEmpty else { return nil }
         let running = NSWorkspace.shared.runningApplications.filter {
             $0.activationPolicy == .regular && !$0.isTerminated
         }
-
-        if let url = urlAttribute(element) {
-            let standardized = url.standardizedFileURL.path
-            if let app = running.first(where: { $0.bundleURL?.standardizedFileURL.path == standardized }) {
-                return app
-            }
-        }
-
-        let labels = labelCandidates(from: element)
-        guard !labels.isEmpty else { return nil }
         return running.first { app in
             let names = [
                 app.localizedName,
@@ -1472,14 +1426,6 @@ final class DockPreviewService: ObservableObject {
         return value as? String
     }
 
-    private func urlAttribute(_ element: AXUIElement) -> URL? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &value) == .success,
-              let value
-        else { return nil }
-        return value as? URL
-    }
-
     private func normalizeLabel(_ value: String) -> String {
         let firstLine = value.components(separatedBy: .newlines).first ?? value
         return firstLine
@@ -1565,6 +1511,7 @@ final class DockPreviewPinnedPanel: ObservableObject, Identifiable {
     private let appPID: pid_t
     private let onClose: (UUID) -> Void
     private let previewProvider = WindowPreviewProvider()
+    private var previewCaptureTask: Task<Void, Never>?
     private var refreshTimer: Timer?
     private var pendingMinimizeConfirmations: [CGWindowID: UUID] = [:]
 
@@ -1586,7 +1533,7 @@ final class DockPreviewPinnedPanel: ObservableObject, Identifiable {
     deinit {
         refreshTimer?.invalidate()
         pendingMinimizeConfirmations.removeAll()
-        previewProvider.cancel()
+        previewCaptureTask?.cancel()
     }
 
     func preview(_ item: SwitcherItem) {
@@ -1605,7 +1552,10 @@ final class DockPreviewPinnedPanel: ObservableObject, Identifiable {
             return
         }
         selectedWindowID = item.windowID
-        WindowActivator.activate(item)
+        WindowActivator.activate(
+            item,
+            handoffSourcePID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+        )
     }
 
     func closeWindow(_ item: SwitcherItem) {
@@ -1658,7 +1608,8 @@ final class DockPreviewPinnedPanel: ObservableObject, Identifiable {
     func closePreviewPanel() {
         refreshTimer?.invalidate()
         pendingMinimizeConfirmations.removeAll()
-        previewProvider.cancel()
+        previewCaptureTask?.cancel()
+        previewCaptureTask = nil
         onClose(id)
     }
 
@@ -1790,7 +1741,11 @@ final class DockPreviewPinnedPanel: ObservableObject, Identifiable {
                                         missingPreview: Bool) {
         guard windowIDsChanged || missingPreview else { return }
 
-        previewProvider.refreshPreviews(for: items, maxPixelSize: 420 * PreviewSizing.scale) { [weak self] windowID, image in
+        previewCaptureTask?.cancel()
+        previewCaptureTask = previewProvider.refreshPreviews(
+            for: items, maxPixelSize: 420 * PreviewSizing.scale,
+            excludedAppsKey: DefaultsKey.windowPreviewExcludedApps
+        ) { [weak self] windowID, image in
             guard let self, self.windows.contains(where: { $0.previewWindowID == windowID }) else { return }
             self.previews[windowID] = image
         }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 
+import Accelerate
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
@@ -13,6 +14,21 @@ enum ScreenCaptureTool: String, CaseIterable {
     case recording
     case text
     case color
+    case scrolling
+    // Append tools. ScreenCaptureService assigns Carbon hotkey ids from this
+    // order, starting at 25, so inserting a case would renumber the rest.
+    case qr
+
+    var settingsDestination: FeatureSettingsDestination {
+        switch self {
+        case .scrolling:
+            return FeatureSettingsDestination(.screenshot, sectionAnchor: .screenshotScrolling)
+        case .qr:
+            return FeatureSettingsDestination(.screenshot, sectionAnchor: .screenQR)
+        case .screenshot, .recording, .text, .color:
+            return feature.settingsDestination
+        }
+    }
 
     var shortcutKey: String {
         switch self {
@@ -20,6 +36,8 @@ enum ScreenCaptureTool: String, CaseIterable {
         case .recording: return "2"
         case .text: return "3"
         case .color: return "4"
+        case .scrolling: return "5"
+        case .qr: return "6"
         }
     }
 
@@ -30,10 +48,11 @@ enum ScreenCaptureTool: String, CaseIterable {
 
     var feature: AppFeature {
         switch self {
-        case .screenshot: return .screenshot
+        case .screenshot, .scrolling: return .screenshot
         case .recording: return .screenRecorder
         case .text: return .screenOCR
         case .color: return .colorPicker
+        case .qr: return .screenOCR
         }
     }
 
@@ -56,12 +75,18 @@ enum ScreenCaptureTool: String, CaseIterable {
         case .screenshot:
             return DedicatedShortcut(role: .screenshot,
                                      enabledKey: DefaultsKey.screenshotShortcutEnabled)
+        case .scrolling:
+            return DedicatedShortcut(role: .screenshotScrolling,
+                                     enabledKey: DefaultsKey.screenshotScrollingShortcutEnabled)
         case .recording:
             return DedicatedShortcut(role: .screenRecorder,
                                      enabledKey: DefaultsKey.recorderShortcutEnabled)
         case .text:
             return DedicatedShortcut(role: .screenOCR,
                                      enabledKey: DefaultsKey.screenOCRShortcutEnabled)
+        case .qr:
+            return DedicatedShortcut(role: .screenQR,
+                                     enabledKey: DefaultsKey.screenQRShortcutEnabled)
         case .color:
             return DedicatedShortcut(role: .colorPicker,
                                      enabledKey: DefaultsKey.colorPickerShortcutEnabled)
@@ -71,8 +96,10 @@ enum ScreenCaptureTool: String, CaseIterable {
     var showCaptureMenuOnShortcutKey: String {
         switch self {
         case .screenshot: return DefaultsKey.screenshotShowCaptureMenuOnShortcut
+        case .scrolling: return DefaultsKey.screenshotScrollingShowCaptureMenuOnShortcut
         case .recording: return DefaultsKey.recorderShowCaptureMenuOnShortcut
         case .text: return DefaultsKey.screenOCRShowCaptureMenuOnShortcut
+        case .qr: return DefaultsKey.screenQRShowCaptureMenuOnShortcut
         case .color: return DefaultsKey.colorPickerShowCaptureMenuOnShortcut
         }
     }
@@ -81,11 +108,41 @@ enum ScreenCaptureTool: String, CaseIterable {
         !fromShortcut || (defaults.object(forKey: showCaptureMenuOnShortcutKey) as? Bool ?? true)
     }
 
+    /// How a finished text or QR selection should read the picture.
+    /// The Copy text shortcut is OCR only. Read QR codes stays the combined
+    /// mode for text captures that were not opened by that shortcut. The QR
+    /// tool never reads text, whether or not the session started on text.
+    enum TextCaptureRead: Equatable {
+        case text
+        case qr
+        case combined
+    }
+
+    func textCaptureRead(dedicatedTextShortcut: Bool) -> TextCaptureRead? {
+        switch self {
+        case .qr:
+            return .qr
+        case .text:
+            return dedicatedTextShortcut ? .text : .combined
+        case .screenshot, .recording, .color, .scrolling:
+            return nil
+        }
+    }
+
+    /// A running recording blocks the capture menu, because picking recording
+    /// from it would stop the take. A shortcut that skips the menu can only
+    /// reach its own tool, so it may run on top of the recording.
+    func opensDuringRecording(fromShortcut: Bool, defaults: UserDefaults = .standard) -> Bool {
+        self != .recording && !showsCaptureMenu(fromShortcut: fromShortcut, defaults: defaults)
+    }
+
     var systemImageName: String {
         switch self {
         case .screenshot: return "camera.viewfinder"
+        case .scrolling: return "rectangle.stack"
         case .recording: return "record.circle"
         case .text: return "text.viewfinder"
+        case .qr: return "qrcode"
         case .color: return "eyedropper"
         }
     }
@@ -98,8 +155,10 @@ enum ScreenCaptureTool: String, CaseIterable {
     func settingsTitle(_ strings: Strings, language: AppLanguage) -> String {
         switch self {
         case .screenshot: return FeatureStrings.screenshot(language).pageTitle
+        case .scrolling: return FeatureStrings.screenshot(language).scrollingCaptureTitle
         case .recording: return FeatureStrings.recorder(language).pageTitle
         case .text: return strings.ocrName
+        case .qr: return strings.qrScanName
         case .color: return strings.colorPickerName
         }
     }
@@ -143,11 +202,11 @@ enum ScreenshotSupport {
                                      screenshotHideVorssaintWindows: Bool)
         -> UnifiedCapturePolicy {
         UnifiedCapturePolicy(
-            freeze: tool == .screenshot ? screenshotFreeze : true,
+            freeze: tool == .scrolling ? false : tool == .screenshot ? screenshotFreeze : true,
             includePointer: tool == .screenshot && screenshotIncludePointer,
             hideVorssaintWindows: tool != .recording && screenshotHideVorssaintWindows,
             keepsContentWindowsOut: tool == .recording || screenshotHideVorssaintWindows,
-            usesGeometry: tool == .recording)
+            usesGeometry: tool == .recording || tool == .scrolling)
     }
 
     static func captureAvailabilityChanged(activeTools: [ScreenCaptureTool],
@@ -171,6 +230,28 @@ enum ScreenshotSupport {
                                       selectionInProgress: Bool,
                                       capturePending: Bool) -> Bool {
         pointerOnDisplay && !selectionInProgress && !capturePending
+    }
+
+    static func fullScreenCaptureControlIsAvailable(selectedTool: ScreenCaptureTool?,
+                                                    standaloneScreenshot: Bool,
+                                                    requiresDraggedRegion: Bool,
+                                                    scrollingCaptureEnabled: Bool) -> Bool {
+        let isScreenshot = standaloneScreenshot || selectedTool == .screenshot
+        return isScreenshot && !requiresDraggedRegion && !scrollingCaptureEnabled
+    }
+
+    static func fullScreenCaptureControlIsVisible(isAvailable: Bool,
+                                                  pointerOnDisplay: Bool,
+                                                  selectionInProgress: Bool,
+                                                  capturePending: Bool) -> Bool {
+        isAvailable && pointerOnDisplay && !selectionInProgress && !capturePending
+    }
+
+    static func fullScreenCaptureControlTopInset(screenChromeHeight: CGFloat,
+                                                 notchControlsHeight: CGFloat?) -> CGFloat {
+        let chrome = screenChromeHeight.isFinite ? max(0, screenChromeHeight) : 0
+        let controls = notchControlsHeight.flatMap { $0.isFinite ? max(0, $0) : nil } ?? 0
+        return max(chrome, controls) + 12
     }
 
     /// Whether the guide should advertise repeating the last capture region.
@@ -224,6 +305,131 @@ enum ScreenshotSupport {
         allowedDelays.contains(raw) ? raw : 0
     }
 
+    static let confirmationPreviewDurations = [1, 2, 3, 5, 10, 0]
+    static let defaultConfirmationPreviewDuration = 3
+    static let recoveryPreviewDismissInterval: TimeInterval = 12
+
+    struct ConfirmationPreviewPresentationPolicy: Equatable {
+        let takesFocus: Bool
+        let closesOnCollapse: Bool
+        let showsDismissButton: Bool
+    }
+
+    static func sanitizedConfirmationPreviewDuration(_ raw: Int) -> Int {
+        confirmationPreviewDurations.contains(raw) ? raw : defaultConfirmationPreviewDuration
+    }
+
+    static func confirmationPreviewDismissInterval(_ raw: Int) -> TimeInterval? {
+        let duration = sanitizedConfirmationPreviewDuration(raw)
+        return duration == 0 ? nil : TimeInterval(duration)
+    }
+
+    static func sharedPreviewDismissInterval(base: TimeInterval?) -> TimeInterval? {
+        base == nil ? nil : 30
+    }
+
+    static func confirmationPreviewPresentationPolicy(
+        dismissInterval: TimeInterval?,
+        prefersFocus: Bool
+    ) -> ConfirmationPreviewPresentationPolicy {
+        let persistent = dismissInterval == nil
+        return ConfirmationPreviewPresentationPolicy(
+            takesFocus: !persistent && prefersFocus,
+            closesOnCollapse: persistent,
+            showsDismissButton: persistent)
+    }
+
+    static func confirmationPreviewPresentationPolicy(
+        dismissInterval: TimeInterval?,
+        defaults: UserDefaults
+    ) -> ConfirmationPreviewPresentationPolicy {
+        confirmationPreviewPresentationPolicy(
+            dismissInterval: dismissInterval,
+            prefersFocus: defaults.bool(forKey: DefaultsKey.screenshotPreviewTakesFocus))
+    }
+
+    static func automaticActionSucceeded(_ action: ScreenshotDefaultAction,
+                                         saved: Bool,
+                                         copied: Bool) -> Bool {
+        switch action {
+        case .none, .edit: return false
+        case .save: return saved
+        case .saveAndCopy: return saved && copied
+        case .copy: return copied
+        }
+    }
+
+    static func shouldShowQuickPreview(defaultAction: ScreenshotDefaultAction,
+                                       saved: Bool,
+                                       copied: Bool,
+                                       confirmationEnabled: Bool) -> Bool {
+        switch defaultAction {
+        case .none: return true
+        case .edit: return false
+        case .save, .saveAndCopy, .copy:
+            return confirmationEnabled
+                || !automaticActionSucceeded(defaultAction, saved: saved, copied: copied)
+        }
+    }
+
+    /// What a finished capture shows once its after-capture action ran.
+    enum QuickPreviewPresentation: Equatable {
+        case hidden
+        /// A nil interval keeps the preview until it is dismissed.
+        case shown(dismissInterval: TimeInterval?)
+    }
+
+    /// The whole decision `route` makes, read from the person's settings: a
+    /// successful action shows the confirmation for its chosen duration or
+    /// nothing at all, while a failed or partial action, or no action, gets
+    /// the recovery preview with its longer timer.
+    static func quickPreviewPresentation(defaultAction: ScreenshotDefaultAction,
+                                         saved: Bool,
+                                         copied: Bool,
+                                         defaults: UserDefaults) -> QuickPreviewPresentation {
+        guard shouldShowQuickPreview(
+            defaultAction: defaultAction, saved: saved, copied: copied,
+            confirmationEnabled: defaults.bool(forKey: DefaultsKey.screenshotPreviewEnabled))
+        else { return .hidden }
+        guard automaticActionSucceeded(defaultAction, saved: saved, copied: copied) else {
+            return .shown(dismissInterval: recoveryPreviewDismissInterval)
+        }
+        // A stored value that is not a number reads as the default duration,
+        // not as 0, which would keep every confirmation until dismissed.
+        let duration = (defaults.object(forKey: DefaultsKey.screenshotPreviewDuration) as? NSNumber)?
+            .intValue ?? defaultConfirmationPreviewDuration
+        return .shown(dismissInterval: confirmationPreviewDismissInterval(duration))
+    }
+
+    /// Whether `route` should start the background automatic copy. When the
+    /// default action already copies synchronously (`copy`, or `saveAndCopy`
+    /// once its save succeeds), a second background copy would encode the
+    /// capture twice and discard its temporary file once the synchronous copy
+    /// advances the pasteboard. If `saveAndCopy` fails before saving, it never
+    /// reaches `copyFile`, so background automatic copy still runs as fallback.
+    static func shouldRunBackgroundAutoCopy(autoCopyEnabled: Bool,
+                                            defaultAction: ScreenshotDefaultAction,
+                                            saved: Bool = false,
+                                            copied: Bool = false) -> Bool {
+        guard autoCopyEnabled else { return false }
+        switch defaultAction {
+        case .none, .save, .edit:
+            return true
+        case .copy:
+            return false
+        case .saveAndCopy:
+            return !saved && !copied
+        }
+    }
+
+    /// Captures go to the shelf on their own only while the shelf is
+    /// installed and on, so a switched-off shelf never fills up unseen.
+    static func addsCapturesToShelf(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: DefaultsKey.screenshotAddToShelf)
+            && AppFeature.shelf.isAvailable(in: defaults)
+            && defaults.bool(forKey: DefaultsKey.shelfEnabled)
+    }
+
     /// Remaining stroke for the one-second countdown ring. Time drives the
     /// value directly so a delayed frame catches up instead of restarting the
     /// animation or leaving the ring frozen.
@@ -235,6 +441,14 @@ enum ScreenshotSupport {
     }
 
     // MARK: - Scrolling capture
+
+    static func scrollingControlsFrame(size: CGSize, visibleFrame: CGRect,
+                                       avoiding scrollPoint: CGPoint?) -> CGRect {
+        var frame = CGRect(x: visibleFrame.midX - size.width / 2, y: visibleFrame.maxY - size.height - 24,
+                           width: size.width, height: size.height)
+        if let scrollPoint, frame.contains(scrollPoint) { frame.origin.y = visibleFrame.minY + 24 }
+        return frame
+    }
 
     /// A failed scroll target must never keep the capture alive forever or
     /// exhaust memory. Reaching a guard keeps the valid portion and explains
@@ -270,12 +484,16 @@ enum ScreenshotSupport {
     static func scrollingSamplesAreStable(_ previous: ScrollingSample,
                                           _ current: ScrollingSample,
                                           contentColumns: Range<Int>? = nil) -> Bool {
-        previous.isValid && current.isValid
-            && previous.width == current.width
-            && previous.height == current.height
-            && scrollingDifference(previous,
-                                   current,
-                                   columns: contentColumns ?? 0..<previous.width) <= 1.5
+        guard previous.isValid, current.isValid,
+              previous.width == current.width,
+              previous.height == current.height else { return false }
+        let columns = contentColumns ?? 0..<previous.width
+        guard columns.lowerBound >= 0, columns.upperBound <= previous.width,
+              !columns.isEmpty else { return false }
+        // Empty space must not dilute movement in a narrow column of text.
+        return scrollingColumnTiles(in: columns, sampleWidth: previous.width).allSatisfy {
+            scrollingDifference(previous, current, columns: $0) <= 1.5
+        }
     }
 
     /// Finds how many rows two successive views share. The calculation is
@@ -321,19 +539,71 @@ enum ScreenshotSupport {
         }
 
         let tiles = scrollingColumnTiles(in: columns, sampleWidth: previous.width)
+        if previous.width > 32 {
+            // Keep native detail where pixels actually change, instead of
+            // shrinking a wide Terminal until different digits look alike.
+            // Limit the expensive offset search to 32 representative columns.
+            let selected: [(column: Int, bounds: Range<Int>)]
+            if columns.count <= 32 {
+                selected = columns.map { ($0, $0..<($0 + 1)) }
+            } else {
+                let perTile = max(1, 32 / tiles.count)
+                selected = tiles.flatMap { tile in
+                    tile.map { column in
+                        (column: column, difference: scrollingDifference(
+                            previous, current, columns: column..<(column + 1)))
+                    }.sorted {
+                        if $0.difference != $1.difference { return $0.difference > $1.difference }
+                        return $0.column < $1.column
+                    }.prefix(perTile).map(\.column).sorted().map { ($0, tile) }
+                }
+            }
+            func compact(_ sample: ScrollingSample) -> ScrollingSample {
+                var pixels = [UInt8]()
+                pixels.reserveCapacity(selected.count * sample.height)
+                for row in 0..<sample.height {
+                    let start = row * sample.width
+                    for selection in selected { pixels.append(sample.pixels[start + selection.column]) }
+                }
+                return .init(width: selected.count, height: sample.height, pixels: pixels)
+            }
+            let transition = scrollingTransition(previous: compact(previous), current: compact(current))
+            if case .advanced(let overlap, let direction, let matched) = transition {
+                let lower = selected[matched.lowerBound].bounds.lowerBound
+                let upper = selected[matched.upperBound - 1].bounds.upperBound
+                return .advanced(overlap: overlap, direction: direction,
+                                 contentColumns: lower..<upper)
+            }
+            return transition
+        }
         let movingTiles = tiles.filter {
             scrollingDifference(previous, current, columns: $0) > 1.5
         }
         guard !movingTiles.isEmpty else { return .unmatched }
 
+        // Compute pixel differences in Accelerate, once per offset. The old
+        // nested Swift pixel loops repeated the work for each tile and candidate
+        // and took seconds per Retina frame in unoptimized Developer builds.
+        let previousPixels = previous.pixels.map(Float.init)
+        let currentPixels = current.pixels.map(Float.init)
+        var differences = [Float](repeating: 0, count: previous.pixels.count)
         var matches: [Match] = []
         for advance in minimumAdvance...maximumAdvance {
+            if Task.isCancelled { return .unmatched }
             for reversed in [false, true] {
+                let count = (height - advance) * previous.width
+                previousPixels.withUnsafeBufferPointer { lhs in
+                    currentPixels.withUnsafeBufferPointer { rhs in
+                        vDSP_vsub(rhs.baseAddress! + (reversed ? advance * previous.width : 0), 1,
+                                  lhs.baseAddress! + (reversed ? 0 : advance * previous.width), 1,
+                                  &differences, 1, vDSP_Length(count))
+                    }
+                }
+                vDSP_vabs(differences, 1, &differences, 1, vDSP_Length(count))
                 guard let match = scrollingCandidate(previous: previous,
-                                                     current: current,
                                                      advance: advance,
-                                                     reversed: reversed,
-                                                     tiles: movingTiles) else { continue }
+                                                     tiles: movingTiles,
+                                                     differences: differences) else { continue }
                 matches.append(Match(advance: advance,
                                      reversed: reversed,
                                      contentColumns: match.contentColumns,
@@ -351,9 +621,12 @@ enum ScreenshotSupport {
             if $0.supportingTiles != $1.supportingTiles {
                 return $0.supportingTiles > $1.supportingTiles
             }
+            // Similar digits can pass the row tolerance at a wrong offset.
+            // Prefer the closer pixel match before rewarding a longer overlap,
+            // which otherwise biases sparse text toward a shorter scroll.
+            if $0.difference != $1.difference { return $0.difference < $1.difference }
             if $0.longestRun != $1.longestRun { return $0.longestRun > $1.longestRun }
-            if $0.matchingRows != $1.matchingRows { return $0.matchingRows > $1.matchingRows }
-            return $0.difference < $1.difference
+            return $0.matchingRows > $1.matchingRows
         }
 
         let best = matches[0]
@@ -362,21 +635,80 @@ enum ScreenshotSupport {
             return .unmatched
         }
 
-        // Repeated blank bands can look equally good at several offsets. A
-        // unique match is required instead of guessing and creating a seam.
-        if let rival = matches.dropFirst().first(where: {
-            $0.reversed != best.reversed || abs($0.advance - best.advance) > 2
-        }),
-           rival.contentColumns.count >= best.contentColumns.count - 1,
-           rival.supportingTiles >= best.supportingTiles - 1,
-           rival.longestRun >= best.longestRun - 2,
-           rival.matchingRows >= best.matchingRows - max(3, best.supportingTiles * 3),
-           rival.difference <= best.difference + 0.75 {
+        // Repeated content can match equally well over different lengths.
+        // Require comparable support so a short blank band does not veto a
+        // longer match, but reject any equally precise, substantial rival.
+        // Scale the error margin down for precise matches: an approximate
+        // low-contrast pattern must not veto an exact overlap.
+        let ambiguityTolerance = min(0.75, best.difference)
+        if matches.dropFirst().contains(where: { rival in
+            (rival.reversed != best.reversed || abs(rival.advance - best.advance) > 2)
+                && rival.contentColumns.count >= best.contentColumns.count - 1
+                && rival.supportingTiles >= best.supportingTiles - 1
+                && rival.longestRun >= max(requiredRun, best.longestRun / 2)
+                && rival.matchingRows >= max(requiredRun, best.matchingRows / 2)
+                && rival.difference <= best.difference + ambiguityTolerance
+        }) {
             return .unmatched
         }
-        return .advanced(overlap: height - best.advance,
-                         direction: best.reversed ? .backward : .forward,
-                         contentColumns: best.contentColumns)
+        return scrollingMotion(previous: best.reversed ? current : previous,
+                               current: best.reversed ? previous : current,
+                               advance: best.advance, columns: best.contentColumns,
+                               direction: best.reversed ? .backward : .forward)
+    }
+
+    private static func scrollingMotion(previous: ScrollingSample, current: ScrollingSample,
+                                        advance: Int, columns: Range<Int>,
+                                        direction: ScrollingDirection) -> ScrollingTransition {
+        let overlap = previous.height - advance
+        var firstChange = current.height, lastChange = -1
+        var firstMoving = current.height, lastMoving = -1, moving = 0
+        var stationaryRows = [Int]()
+        var unexplainedChange = false
+        for row in 0..<current.height {
+            var aligned = 0, shifted = 0
+            for column in columns {
+                let index = row * current.width + column
+                let pixel = Int(current.pixels[index])
+                aligned += abs(Int(previous.pixels[index]) - pixel)
+                if row < overlap {
+                    shifted += abs(Int(previous.pixels[index + advance * previous.width]) - pixel)
+                }
+            }
+            let alignedError = Double(aligned) / Double(columns.count)
+            if alignedError > 1.5 {
+                firstChange = min(firstChange, row)
+                lastChange = row
+            }
+            guard row < overlap else { continue }
+            let shiftedError = Double(shifted) / Double(columns.count)
+            if shiftedError <= 8 && alignedError > shiftedError + 1.5 {
+                firstMoving = min(firstMoving, row)
+                lastMoving = row
+                moving += 1
+            } else if alignedError <= 1.5 && shiftedError > alignedError + 1.5 {
+                stationaryRows.append(row)
+            } else if alignedError > 1.5 && shiftedError > 8 {
+                unexplainedChange = true
+            }
+        }
+        guard moving > 0 else { return .unmatched }
+        if lastChange - firstChange + 1 < current.height / 2 {
+            // A moving banner between stationary document features is not a
+            // wheel advance. On a blank background we cannot identify the
+            // document, but a clipped animation cannot explain every changed
+            // row at the proposed offset. A sparse line sliding intact can.
+            if stationaryRows.count > moving,
+               stationaryRows.contains(firstChange - 1),
+               stationaryRows.contains(lastChange + 1) { return .end }
+            if unexplainedChange || lastChange >= overlap { return .unmatched }
+        }
+        // Fixed headers and footers are outside the moving content. Their
+        // texture must never outvote a few widely spaced lines of real text.
+        let movingRegion = firstMoving...lastMoving
+        guard stationaryRows.lazy.filter({ movingRegion.contains($0) }).count <= moving
+        else { return .unmatched }
+        return .advanced(overlap: overlap, direction: direction, contentColumns: columns)
     }
 
     /// A fixed footer stays at the same viewport rows while the page behind it
@@ -469,17 +801,15 @@ enum ScreenshotSupport {
     }
 
     private static func scrollingCandidate(previous: ScrollingSample,
-                                           current: ScrollingSample,
                                            advance: Int,
-                                           reversed: Bool,
-                                           tiles: [Range<Int>]) -> ScrollingCandidate? {
+                                           tiles: [Range<Int>],
+                                           differences: [Float]) -> ScrollingCandidate? {
         let requiredRun = max(8, min(28, previous.height / 12))
         let matches = tiles.map { tile -> (Range<Int>, ScrollingRowMatch?) in
             guard let match = scrollingMatch(previous: previous,
-                                              current: current,
                                               advance: advance,
-                                              reversed: reversed,
-                                              columns: tile),
+                                              columns: tile,
+                                              differences: differences),
                   match.longestRun >= requiredRun,
                   match.matchingRows >= max(requiredRun, match.comparedRows / 3)
             else { return (tile, nil) }
@@ -509,10 +839,9 @@ enum ScreenshotSupport {
                   let last = supported.last else { return nil }
             let contentColumns = first.0.lowerBound..<last.0.upperBound
             guard let combined = scrollingMatch(previous: previous,
-                                                 current: current,
                                                  advance: advance,
-                                                 reversed: reversed,
-                                                 columns: contentColumns),
+                                                 columns: contentColumns,
+                                                 differences: differences),
                   combined.longestRun >= requiredRun,
                   combined.matchingRows >= max(requiredRun, combined.comparedRows / 3)
             else { return nil }
@@ -540,51 +869,54 @@ enum ScreenshotSupport {
     }
 
     private static func scrollingMatch(previous: ScrollingSample,
-                                       current: ScrollingSample,
                                        advance: Int,
-                                       reversed: Bool,
-                                       columns: Range<Int>) -> ScrollingRowMatch? {
+                                       columns: Range<Int>,
+                                       differences: [Float]) -> ScrollingRowMatch? {
         let width = previous.width
-        let edgeInset = max(2, previous.height / 10)
+        // Trim the shared rows, not the whole viewport. A viewport-sized inset
+        // can erase a valid smaller overlap and strand a long capture on its
+        // last accepted frame, or favor a blank band at the wrong offset.
+        let edgeInset = max(2, (previous.height - advance) / 10)
         let lastRow = previous.height - advance - edgeInset
         guard lastRow > edgeInset,
               columns.lowerBound >= 0,
               columns.upperBound <= width,
               !columns.isEmpty else { return nil }
 
+        let rowCount = lastRow - edgeInset
+        var rowDifferences = [Float](repeating: 0, count: rowCount)
+        let weights = [Float](repeating: 1, count: columns.count)
+        differences.withUnsafeBufferPointer { buffer in
+            vDSP_desamp(buffer.baseAddress! + edgeInset * width + columns.lowerBound,
+                        vDSP_Stride(width), weights, &rowDifferences,
+                        vDSP_Length(rowCount), vDSP_Length(columns.count))
+        }
         var longestRun = 0
         var run = 0
         var matchingRows = 0
-        var comparedRows = 0
-        var totalDifference = 0
-        var comparedPixels = 0
-        for currentRow in edgeInset..<lastRow {
-            let previousRow = currentRow + advance
-            let previousStart = (reversed ? currentRow : previousRow) * width
-            let currentStart = (reversed ? previousRow : currentRow) * width
-            var rowDifference = 0
-            for column in columns {
-                rowDifference += abs(Int(previous.pixels[previousStart + column])
-                    - Int(current.pixels[currentStart + column]))
-            }
-            let rowPixels = columns.count
-            let average = Double(rowDifference) / Double(rowPixels)
-            totalDifference += rowDifference
-            comparedPixels += rowPixels
-            comparedRows += 1
-            if average <= 8 {
-                run += 1
-                matchingRows += 1
-                longestRun = max(longestRun, run)
-            } else {
-                run = 0
+        var totalDifference: Float = 0
+        let threshold = Float(columns.count * 8)
+        rowDifferences.withUnsafeBufferPointer { rows in
+            var row = 0
+            while row < rowCount {
+                if rows[row] <= threshold {
+                    totalDifference += rows[row]
+                    run += 1
+                    matchingRows += 1
+                    if run > longestRun { longestRun = run }
+                } else {
+                    // Bound the influence of a changing block without treating
+                    // its rows as matches or discarding their error entirely.
+                    totalDifference += threshold
+                    run = 0
+                }
+                row += 1
             }
         }
-        guard comparedPixels > 0 else { return nil }
         return ScrollingRowMatch(longestRun: longestRun,
                                  matchingRows: matchingRows,
-                                 comparedRows: comparedRows,
-                                 difference: Double(totalDifference) / Double(comparedPixels))
+                                 comparedRows: rowCount,
+                                 difference: Double(totalDifference) / Double(rowCount * columns.count))
     }
 
     static func scrollingPixelRange(sampleColumns: Range<Int>,
@@ -654,6 +986,37 @@ enum ScreenshotSupport {
                                        within bounds: CGRect) -> Bool {
         bounds.contains(point)
             && (draft.standardized == bounds.standardized || !draft.contains(point))
+    }
+
+    /// A captured image's alpha, top row first.
+    struct AlphaCoverage {
+        let alpha: [UInt8]
+        let width: Int
+        let height: Int
+
+        /// Total alpha inside `rect`, in image pixels from the top left.
+        func sum(in rect: CGRect) -> Int {
+            let area = rect.integral.intersection(CGRect(x: 0, y: 0, width: width, height: height))
+            guard !area.isNull, !area.isEmpty else { return 0 }
+            var total = 0
+            for row in Int(area.minY)..<Int(area.maxY) {
+                let start = row * width
+                for column in Int(area.minX)..<Int(area.maxX) { total += Int(alpha[start + column]) }
+            }
+            return total
+        }
+    }
+
+    /// Where a display capture of only some windows put them. Older systems
+    /// draw each window where it sits on the display. macOS 27 packs the
+    /// included windows into the image's top-left corner, keeping their
+    /// relative layout, so cropping at the window's place on screen kept only
+    /// its lower-right part beside empty space. Everything but those windows
+    /// is transparent, so
+    /// the placement that holds more of them is the one the system used.
+    static func attachedCaptureCrop(placed: CGRect, packed: CGRect,
+                                    coverage: AlphaCoverage) -> CGRect {
+        coverage.sum(in: packed) > coverage.sum(in: placed) ? packed : placed
     }
 
     static func clamp(_ rect: CGRect, to bounds: CGRect) -> CGRect {
@@ -764,15 +1127,15 @@ enum ScreenshotSupport {
             let area = overlap.isNull ? 0 : max(0, overlap.width) * max(0, overlap.height)
             let winsTie = area == selectedArea
                 && area > 0
-                && screen.frame.contains(pointer)
-                && !(selected?.frame.contains(pointer) ?? false)
+                && NSMouseInRect(pointer, screen.frame, false)
+                && !(selected.map { NSMouseInRect(pointer, $0.frame, false) } ?? false)
             if area > selectedArea || winsTie {
                 selected = screen
                 selectedArea = area
             }
         }
         if let selected { return selected.visibleFrame }
-        return screens.first { $0.frame.contains(pointer) }?.visibleFrame ?? fallback
+        return screens.first { NSMouseInRect(pointer, $0.frame, false) }?.visibleFrame ?? fallback
     }
 
     /// Places the capture preview beside the selection in automatic mode, or
@@ -860,6 +1223,67 @@ enum ScreenshotSupport {
                       height: min(maximum.height, max(minimum.height, preferred.height)))
     }
 
+    /// The footer under the canvas wraps to a second row when a tool's
+    /// controls do not fit beside the info and zoom chips, so its height
+    /// changes with the tool.
+    static let editorWrappedFooterHeight: CGFloat = 76
+
+    /// The height the tool rail plans for: its column, less what a wrapped
+    /// footer would take from it, so picking a tool never reflows the rail
+    /// under the pointer.
+    static func toolRailHeight(column: CGFloat, footer: CGFloat) -> CGFloat {
+        min(column, column + footer - editorWrappedFooterHeight)
+    }
+
+    /// How the tool rail fits its height. Regular rows when every tool fits,
+    /// compact rows when only those fit, and past that the last tools move
+    /// behind an overflow button, as toolbar items that do not fit do.
+    struct ToolRailLayout: Equatable {
+        var rowHeight: CGFloat = 29
+        var spacing: CGFloat = 2
+        /// Tools shown as buttons. The ones after them are in the overflow menu.
+        var visibleTools: Int
+
+        /// The rail's padding and the divider above the gear.
+        static let chromeHeight: CGFloat = 15
+
+        init(toolCount: Int, height: CGFloat) {
+            visibleTools = toolCount
+            // Every tool and the gear.
+            if Self.chromeHeight + CGFloat(toolCount + 1) * (rowHeight + spacing) <= height { return }
+            // Compact rows still hold all of them in the shortest editor.
+            rowHeight = 23
+            spacing = 1
+            let rows = Int(((height - Self.chromeHeight) / (rowHeight + spacing)).rounded(.down))
+            if rows >= toolCount + 1 { return }
+            // The overflow button and the gear take the last two rows.
+            visibleTools = max(0, rows - 2)
+        }
+    }
+
+    /// Select-to-copy utilities answer a mouse drag with a posted ⌘C, which in
+    /// the editor would copy the capture and close it under a stroke that has
+    /// not landed yet. A ⌘C another process posts while the pointer presses or
+    /// drags in the editor, or just after, is theirs; a pressed ⌘C always copies.
+    static let editorPostedCopyGrace: TimeInterval = 0.6
+
+    static func editorIgnoresPostedCopy(sourceProcessID: Int64,
+                                        ownProcessID: Int64,
+                                        now: TimeInterval,
+                                        lastPointerActivity: TimeInterval) -> Bool {
+        sourceProcessID != 0 && sourceProcessID != ownProcessID
+            && now - lastPointerActivity < editorPostedCopyGrace
+    }
+
+    /// A held Return or ⌘C repeats into what the first press left on screen:
+    /// Return that applied a crop, or chose Edit in the preview, would copy
+    /// the capture and close the editor a moment later. A held ⌘V would
+    /// stack copies of the same image exactly under the pasted one.
+    static func editorIgnoresRepeatedOutputKey(keyCode: Int, command: Bool, isRepeat: Bool) -> Bool {
+        isRepeat && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter
+            || (command && (keyCode == kVK_ANSI_C || keyCode == kVK_ANSI_V)))
+    }
+
     /// Local key monitors normally receive the editor's window number, but
     /// AppKit can clear it while resolving a main-menu key equivalent such as
     /// Command-Z. In that case the key window still owns the event. Never use
@@ -894,6 +1318,22 @@ enum ScreenshotSupport {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         return "\(prefix) \(formatter.string(from: date)).\(fileExtension)"
+    }
+
+    /// Marks a saved capture the way macOS marks its own screenshots, so
+    /// Spotlight and the Cleaner's forgotten screenshots treat both alike.
+    /// Best effort: an unmarked file is only never offered for cleaning.
+    static func markAsScreenCapture(_ url: URL) {
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: true,
+                                                             format: .binary,
+                                                             options: 0) else { return }
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return }
+            _ = data.withUnsafeBytes {
+                setxattr(path, "com.apple.metadata:kMDItemIsScreenCapture",
+                         $0.baseAddress, data.count, 0, XATTR_NOFOLLOW)
+            }
+        }
     }
 
     /// Writes one drag payload into its own temporary directory. Separate
@@ -1160,30 +1600,65 @@ enum ScreenshotSupport {
 
     // MARK: - Annotation model
 
+    /// Movement in view points, so clicks keep the same tolerance at every
+    /// zoom. Only the pen keeps its path when it returns to the start; other
+    /// tools still discard a shape whose endpoints form a click.
+    struct EditorDrag {
+        private var start: CGPoint = .zero
+        private var stayedNearStart = true
+        private var endsNearStart = true
+
+        mutating func begin(at point: CGPoint) {
+            start = point
+            stayedNearStart = true
+            endsNearStart = true
+        }
+
+        mutating func update(to point: CGPoint) {
+            endsNearStart = hypot(point.x - start.x, point.y - start.y) < 7
+            stayedNearStart = stayedNearStart && endsNearStart
+        }
+
+        func isTap(for tool: Tool) -> Bool {
+            tool == .freehand ? stayedNearStart : endsNearStart
+        }
+    }
+
     enum Tool: String, CaseIterable {
         // Case order is the default rail order and therefore the default
         // mapping for keys 1 through 9. Put the common actions first.
         case select, arrow, pixelate, crop, text, sticker, rect, highlight,
-             freehand, line, ellipse, counter, redact
+             freehand, line, ellipse, counter, redact, spotlight, expandCanvas, image
+
+        /// Content-only image annotations never appear in the tool rail.
+        static var editorTools: [Tool] { allCases.filter { $0 != .image } }
 
         static let shortcutLimit = 9
 
         static var defaultOrderStorage: String {
-            allCases.map(\.rawValue).joined(separator: ",")
+            editorTools.map(\.rawValue).joined(separator: ",")
         }
 
         /// Tools that create an annotation by dragging a rectangle.
         var dragsRect: Bool {
             switch self {
-            case .rect, .ellipse, .highlight, .pixelate, .redact: return true
-            case .select, .arrow, .line, .freehand, .text, .sticker, .counter, .crop:
+            case .rect, .ellipse, .highlight, .pixelate, .redact, .spotlight: return true
+            case .select, .arrow, .line, .freehand, .text, .sticker, .counter, .crop, .expandCanvas, .image:
                 return false
             }
         }
 
         /// Existing rectangular marks with visible resize grips.
         var resizesWithHandles: Bool {
-            dragsRect || self == .sticker
+            dragsRect || self == .sticker || self == .image
+        }
+
+        /// The tool a new editor opens with. Select, crop and expand canvas
+        /// act on the capture as a whole and an image is never picked by
+        /// hand, so each falls back to arrow and the editor opens ready to draw.
+        static func startingTool(remembered raw: String?) -> Tool {
+            let tool = Tool(rawValue: raw ?? "") ?? .arrow
+            return [.select, .crop, .expandCanvas, .image].contains(tool) ? .arrow : tool
         }
 
         /// Saved ids first, then any tools added by a later version in the
@@ -1192,12 +1667,12 @@ enum ScreenshotSupport {
             var seen = Set<Tool>()
             var result: [Tool] = []
             for id in (raw ?? "").split(separator: ",") {
-                guard let tool = Tool(rawValue: String(id)),
+                guard let tool = Tool(rawValue: String(id)), tool != .image,
                       seen.insert(tool).inserted
                 else { continue }
                 result.append(tool)
             }
-            for tool in allCases where seen.insert(tool).inserted {
+            for tool in editorTools where seen.insert(tool).inserted {
                 result.append(tool)
             }
             return result
@@ -1226,7 +1701,7 @@ enum ScreenshotSupport {
             var result: [Tool: GlobalShortcut] = [:]
             for entry in (raw ?? "").split(separator: ",") {
                 let pair = entry.split(separator: "=", maxSplits: 1)
-                guard pair.count == 2, let tool = Tool(rawValue: String(pair[0])),
+                guard pair.count == 2, let tool = Tool(rawValue: String(pair[0])), tool != .image,
                       let shortcut = GlobalShortcut(storageValue: String(pair[1]), requiringModifier: false),
                       !isReservedEditorKey(shortcut) else { continue }
                 result[tool] = shortcut
@@ -1234,7 +1709,7 @@ enum ScreenshotSupport {
             // Edited backups can contain duplicate bindings. Keep one owner,
             // in rail-default order, so routing and the displayed keys agree.
             var seen = Set<GlobalShortcut>()
-            for tool in allCases {
+            for tool in editorTools {
                 if let shortcut = result[tool], !seen.insert(shortcut).inserted {
                     result[tool] = nil
                 }
@@ -1249,7 +1724,7 @@ enum ScreenshotSupport {
         }
 
         static func bindingsStorage(_ bindings: [Tool: GlobalShortcut]) -> String {
-            allCases.compactMap { tool in
+            editorTools.compactMap { tool in
                 bindings[tool].map { "\(tool.rawValue)=\($0.storageValue)" }
             }.joined(separator: ",")
         }
@@ -1258,7 +1733,7 @@ enum ScreenshotSupport {
             let key = Int(shortcut.keyCode)
             if shortcut.modifiers.contains(.command) {
                 // The editor's Command branch also accepts extra modifiers.
-                return [kVK_ANSI_C, kVK_ANSI_S, kVK_ANSI_Z, kVK_ANSI_P,
+                return [kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_S, kVK_ANSI_Z, kVK_ANSI_P,
                         kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_Equal, kVK_ANSI_Minus,
                         kVK_Delete, kVK_ForwardDelete, kVK_ANSI_W, kVK_ANSI_Q].contains(key)
             }
@@ -1280,7 +1755,7 @@ enum ScreenshotSupport {
                 return tool
             }
             let shortcut = GlobalShortcut(keyCode: keyCode, modifiers: modifiers)
-            return allCases.first(where: { bindings[$0] == shortcut })
+            return editorTools.first(where: { bindings[$0] == shortcut })
         }
 
         /// The rail slot a recorded key names, read from what the key types
@@ -1336,7 +1811,7 @@ enum ScreenshotSupport {
         ) -> BindingRejection? {
             if isReservedEditorKey(shortcut) { return .reserved }
             let bindings = bindings(from: bindingsRaw)
-            if let other = allCases.first(where: { $0 != tool && bindings[$0] == shortcut }) {
+            if let other = editorTools.first(where: { $0 != tool && bindings[$0] == shortcut }) {
                 return .tool(other)
             }
             if let role = roleConflict(shortcut) { return .role(role) }
@@ -1418,11 +1893,91 @@ enum ScreenshotSupport {
         }
     }
 
+    /// Text point sizes at 1x, offered as presets. Text has its own size
+    /// instead of borrowing the shape thickness, so a thin arrow can sit
+    /// beside a large label.
+    static let textSizes: [Int] = [10, 12, 14, 16, 19, 24, 28, 36, 48, 64, 72, 96]
+    static let defaultTextSize = 19
+
+    static func sanitizedTextSize(_ size: Int) -> Int {
+        guard let first = textSizes.first, let last = textSizes.last else { return defaultTextSize }
+        return size == 0 ? defaultTextSize : min(max(size, first), last)
+    }
+
+    /// The preset one step away from `size`, or nil at either end.
+    static func steppedTextSize(from size: Int, up: Bool) -> Int? {
+        up ? textSizes.first(where: { $0 > size }) : textSizes.last(where: { $0 < size })
+    }
+
+    /// How dark a spotlight turns everything outside its regions, from 0
+    /// (untouched) to 1 (black).
+    static let defaultSpotlightDim: CGFloat = 0.5
+
+    /// A stored or passed dim kept within 0...1; an unreadable one falls
+    /// back to the default.
+    static func sanitizedSpotlightDim(_ strength: CGFloat) -> CGFloat {
+        strength.isFinite ? min(max(strength, 0), 1) : defaultSpotlightDim
+    }
+
+    /// The dim the editor's control settles on: the nearest 5% step, so a
+    /// continuous slider needs no tick marks and the spoken percent stays
+    /// whole.
+    static func steppedSpotlightDim(_ strength: CGFloat) -> CGFloat {
+        (sanitizedSpotlightDim(strength) * 20).rounded() / 20
+    }
+
+    /// How hard a blur hides what is under it, from 1 (lightest) to 5
+    /// (heaviest). Level 3 is the strength blurs always had. The screenshot
+    /// pixelate tool and video blurs share the scale so a level means the
+    /// same thing in both editors.
+    enum BlurStrength {
+        static let levels = 1...5
+        static let defaultLevel = 3
+
+        static func sanitized(_ level: Int) -> Int {
+            min(max(level, levels.lowerBound), levels.upperBound)
+        }
+
+        /// Where a new capture's pixelate tool starts: the remembered level,
+        /// but never a light one. Levels 1 and 2 make blocks smaller than a
+        /// line of text, which can stay readable, so they are picked area by
+        /// area instead of carried into the next redaction.
+        static func startingLevel(remembered: Int) -> Int {
+            max(sanitized(remembered), defaultLevel)
+        }
+
+        /// What the level does to the mosaic block, relative to level 3.
+        static func blockFactor(for level: Int) -> CGFloat {
+            switch sanitized(level) {
+            case 1: return 0.4
+            case 2: return 0.65
+            case 4: return 1.5
+            case 5: return 2.2
+            default: return 1
+            }
+        }
+    }
+
     enum ArrowStyleID: String, CaseIterable {
         case filled, outline, open, doubleEnded, scribbly
 
         static func sanitized(_ raw: String?) -> ArrowStyleID {
             ArrowStyleID(rawValue: raw ?? "") ?? .filled
+        }
+    }
+
+    /// What a blur area does to what is under it. Pixelate was the only style
+    /// before, so it stays the default.
+    enum BlurStyleID: String, CaseIterable {
+        case pixelate, blur, erase
+
+        static func sanitized(_ raw: String?) -> BlurStyleID {
+            BlurStyleID(rawValue: raw ?? "") ?? .pixelate
+        }
+
+        /// Erasing paints the surroundings over the area, so it has no strength.
+        var usesStrength: Bool {
+            self != .erase
         }
     }
 
@@ -1473,6 +2028,28 @@ enum ScreenshotSupport {
         return movedRect(rect, by: .zero, within: bounds)
     }
 
+    /// Immutable pixels shared by image annotations and undo snapshots.
+    final class ImageAsset: Equatable {
+        /// Stable identity for saved-state comparisons after the pixels have been released.
+        let id = UUID()
+        let image: CGImage
+        init(image: CGImage) { self.image = image }
+        static func == (lhs: ImageAsset, rhs: ImageAsset) -> Bool { lhs === rhs }
+    }
+
+    /// Dirty-state comparisons remember each image layer's identity without
+    /// keeping its potentially large image alive after it leaves history.
+    struct SavedAnnotation: Equatable {
+        private var annotation: Annotation
+        private let imageID: UUID?
+
+        init(_ source: Annotation) {
+            annotation = source
+            imageID = source.imageAsset?.id
+            annotation.imageAsset = nil
+        }
+    }
+
     /// One annotation on the canvas. Geometry lives in image-point
     /// coordinates (top-left origin), so export is resolution-exact and the
     /// view only scales for display.
@@ -1484,9 +2061,16 @@ enum ScreenshotSupport {
         var text: String
         var color: ColorID
         var stroke: StrokeID
+        var textSize: Int
+        var blurLevel: Int
+        var blurStyle: BlurStyleID
+        /// A blur area that covers only the text recognized inside it.
+        var blurTextOnly: Bool
         var arrowStyle: ArrowStyleID
         var scribbleSeed: UInt64
         var number: Int
+        var imageAsset: ImageAsset?
+        var renderReferenceSize: CGSize?
 
         init(id: UUID = UUID(),
              tool: Tool,
@@ -1495,9 +2079,15 @@ enum ScreenshotSupport {
              text: String = "",
              color: ColorID = .red,
              stroke: StrokeID = .medium,
+             textSize: Int = ScreenshotSupport.defaultTextSize,
+             blurLevel: Int = BlurStrength.defaultLevel,
+             blurStyle: BlurStyleID = .pixelate,
+             blurTextOnly: Bool = false,
              arrowStyle: ArrowStyleID = .filled,
              scribbleSeed: UInt64? = nil,
-             number: Int = 0) {
+             number: Int = 0,
+             imageAsset: ImageAsset? = nil,
+             renderReferenceSize: CGSize? = nil) {
             self.id = id
             self.tool = tool
             self.rect = rect
@@ -1505,12 +2095,18 @@ enum ScreenshotSupport {
             self.text = text
             self.color = color
             self.stroke = stroke
+            self.textSize = textSize
+            self.blurLevel = blurLevel
+            self.blurStyle = blurStyle
+            self.blurTextOnly = blurTextOnly
             self.arrowStyle = arrowStyle
             self.scribbleSeed = scribbleSeed
                 ?? (arrowStyle == .scribbly
                     ? ScreenshotSupport.randomScribbleSeed()
                     : 0)
             self.number = number
+            self.imageAsset = imageAsset
+            self.renderReferenceSize = renderReferenceSize
         }
     }
 
@@ -1519,6 +2115,10 @@ enum ScreenshotSupport {
         let color: ColorID?
         let stroke: StrokeID?
         let arrowStyle: ArrowStyleID?
+        var textSize: Int? = nil
+        var blurLevel: Int? = nil
+        var blurStyle: BlurStyleID? = nil
+        var blurTextOnly: Bool? = nil
     }
 
     static func selectionStyle(for annotation: Annotation) -> SelectionStyle {
@@ -1527,15 +2127,27 @@ enum ScreenshotSupport {
             return SelectionStyle(color: annotation.color,
                                   stroke: annotation.stroke,
                                   arrowStyle: annotation.arrowStyle)
-        case .line, .rect, .ellipse, .freehand, .text:
+        case .line, .rect, .ellipse, .freehand:
             return SelectionStyle(color: annotation.color,
                                   stroke: annotation.stroke,
                                   arrowStyle: nil)
+        case .text:
+            return SelectionStyle(color: annotation.color,
+                                  stroke: nil,
+                                  arrowStyle: nil,
+                                  textSize: annotation.textSize)
         case .highlight, .counter, .redact:
             return SelectionStyle(color: annotation.color,
                                   stroke: nil,
                                   arrowStyle: nil)
-        case .sticker, .pixelate, .select, .crop:
+        case .pixelate:
+            return SelectionStyle(color: nil,
+                                  stroke: nil,
+                                  arrowStyle: nil,
+                                  blurLevel: annotation.blurLevel,
+                                  blurStyle: annotation.blurStyle,
+                                  blurTextOnly: annotation.blurTextOnly)
+        case .sticker, .select, .crop, .spotlight, .expandCanvas, .image:
             return SelectionStyle(color: nil,
                                   stroke: nil,
                                   arrowStyle: nil)
@@ -1661,6 +2273,30 @@ enum ScreenshotSupport {
                      to: bounds)
     }
 
+    /// A picture's own pixels rather than a window into another picture.
+    /// `cropping(to:)` keeps the parent frame alive, so an 800×600 crop of a
+    /// 5K capture would hold the whole display in memory. Size, colour space
+    /// and byte order stay as they were; only ownership changes. Nil when the
+    /// pixels cannot be copied, and the caller keeps what it had.
+    static func independentImage(_ image: CGImage) -> CGImage? {
+        let space = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let alpha: CGImageAlphaInfo
+        switch image.alphaInfo {
+        case .none, .noneSkipLast, .noneSkipFirst, .premultipliedLast, .premultipliedFirst:
+            alpha = image.alphaInfo
+        default:
+            alpha = .premultipliedLast
+        }
+        guard let context = CGContext(data: nil, width: image.width, height: image.height,
+                                      bitsPerComponent: image.bitsPerComponent, bytesPerRow: 0,
+                                      space: space, bitmapInfo: alpha.rawValue)
+        else { return nil }
+        // Straight pixels: a resize or a smoothing pass here would move them.
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return context.makeImage()
+    }
+
     /// A stable square of source pixels for the crop loupe. Near an image
     /// edge the sample slides inward instead of shrinking, and the loupe's
     /// reticle still marks the exact adjusted pixel.
@@ -1699,6 +2335,24 @@ enum ScreenshotSupport {
         }
         if lineDelta != 0 { return CGFloat(lineDelta) }
         return scrollingDelta.isFinite ? scrollingDelta : 0
+    }
+
+    /// Fast mode on a plain wheel. Its 15% per event was tuned for a smoothed
+    /// wheel, whose train of packets per notch sweeps the range; one discrete
+    /// event per notch made fast mode crawl at the same pace as stepped mode.
+    /// A plain notch therefore zooms by three of those factors. The event's
+    /// line count is left out, as stepped mode leaves it out: scroll tools
+    /// write a fixed count per notch there, and following it would let one
+    /// notch cross the whole range.
+    static func captureLoupeFastZoom(_ zoom: CGFloat,
+                                     adjustedBy scrollDelta: CGFloat,
+                                     isContinuous: Bool) -> CGFloat {
+        guard !isContinuous, scrollDelta.isFinite, scrollDelta != 0 else {
+            return captureLoupeZoom(zoom, adjustedBy: scrollDelta)
+        }
+        var result = zoom
+        for _ in 0..<3 { result = captureLoupeZoom(result, adjustedBy: scrollDelta) }
+        return result
     }
 
     /// Fast mode preserves the original one-step-per-event behavior.
@@ -2019,11 +2673,81 @@ enum ScreenshotSupport {
 
     // MARK: - Redaction
 
-    /// Pixelation block size in image pixels: coarse enough that the mosaic
-    /// carries no legible detail, scaled to the capture so small crops and
-    /// full screens redact equally well.
-    static func pixelBlockSize(for imageSize: CGSize) -> Int {
-        max(10, Int(min(imageSize.width, imageSize.height) / 55))
+    /// Pixelation block size in image pixels, scaled to the capture so small
+    /// crops and full screens redact equally well. From the default level up
+    /// the mosaic carries no legible detail; levels 1 and 2 are lighter and
+    /// can leave large text readable.
+    static func pixelBlockSize(for imageSize: CGSize,
+                               level: Int = BlurStrength.defaultLevel) -> Int {
+        let base = max(10, Int(min(imageSize.width, imageSize.height) / 55))
+        return max(2, Int((CGFloat(base) * BlurStrength.blockFactor(for: level)).rounded()))
+    }
+
+    /// The blur levels the pixelate marks use. Keep only their sampled mosaics;
+    /// drawing expands each one to the capture size when needed.
+    static func mosaicLevels(for annotations: [Annotation]) -> Set<Int> {
+        blurLevels(for: annotations, style: .pixelate)
+    }
+
+    /// The levels the soft blur marks use, each kept as a small blurred sample
+    /// the same way.
+    static func softBlurLevels(for annotations: [Annotation]) -> Set<Int> {
+        blurLevels(for: annotations, style: .blur)
+    }
+
+    private static func blurLevels(for annotations: [Annotation], style: BlurStyleID) -> Set<Int> {
+        Set(annotations.filter { $0.tool == .pixelate && $0.blurStyle == style }.map(\.blurLevel))
+    }
+
+    /// Recognized words joined into the runs a text only blur area covers.
+    /// Neighboring words on a line share one run, so the spaces between them
+    /// are covered too, and words far apart, like table columns, stay apart.
+    /// Each run is padded past the antialiased edges of its glyphs.
+    static func textRuns(from words: [RecognizedWord]) -> [CGRect] {
+        var runs: [CGRect] = []
+        var current: (rect: CGRect, line: Int)?
+        for word in words where word.rect.width > 0 && word.rect.height > 0 {
+            if let run = current, run.line == word.line {
+                let height = max(run.rect.height, word.rect.height)
+                let gap = max(word.rect.minX - run.rect.maxX, run.rect.minX - word.rect.maxX, 0)
+                let overlap = min(run.rect.maxY, word.rect.maxY) - max(run.rect.minY, word.rect.minY)
+                if gap <= height * 1.5,
+                   overlap >= min(run.rect.height, word.rect.height) / 2 {
+                    current = (run.rect.union(word.rect), run.line)
+                    continue
+                }
+            }
+            if let run = current { runs.append(paddedTextRun(run.rect)) }
+            current = (word.rect, word.line)
+        }
+        if let run = current { runs.append(paddedTextRun(run.rect)) }
+        return runs
+    }
+
+    private static func paddedTextRun(_ rect: CGRect) -> CGRect {
+        // In a tall band recognition can place a box a few pixels off, or
+        // stop it short of the glyphs, so the padding above and below is wider.
+        // A word read one letter short ends its box before that letter, so
+        // each end reaches about a glyph further.
+        rect.insetBy(dx: -max(1, rect.height * 0.6), dy: -max(1, rect.height * 0.3))
+    }
+
+    /// Runs moved into a crop's coordinates, keeping those still on it, or
+    /// nil when there were none to move.
+    static func croppedRuns(_ runs: [CGRect]?, by crop: CGRect) -> [CGRect]? {
+        let bounds = CGRect(origin: .zero, size: crop.size)
+        return runs?.compactMap { run -> CGRect? in
+            let moved = run.offsetBy(dx: -crop.minX, dy: -crop.minY)
+            return moved.intersects(bounds) ? moved : nil
+        }
+    }
+
+    /// The runs a text only blur area covers: every run that reaches into it.
+    /// Nil runs mean recognition has not read the capture yet, and the whole
+    /// area stands in for them, so an early export never leaves text readable.
+    static func blurTextRuns(in rect: CGRect, from runs: [CGRect]?) -> [CGRect] {
+        guard let runs else { return [rect] }
+        return runs.filter { $0.intersects(rect) }
     }
 
     // MARK: - Export
@@ -2070,6 +2794,43 @@ enum ScreenshotSupport {
     static func cardCornerRadius(for imageSize: CGSize, factor: CGFloat) -> CGFloat {
         let clamped = max(0, min(1, factor))
         return (clamped * min(imageSize.width, imageSize.height) * 0.2).rounded()
+    }
+
+    /// The rounding a picture already carries in its alpha, such as a window
+    /// captured with its own corners, in image pixels: how far transparency
+    /// reaches in along each corner's diagonal, read as the radius of the arc
+    /// that meets the diagonal there. The least rounded corner wins, so a
+    /// mark drawn into one corner cannot round the card past the picture. An
+    /// opaque picture reads 0.
+    static func transparentCornerRadius(of image: CGImage) -> CGFloat {
+        let side = min(image.width, image.height, 512) / 2
+        guard side >= 2 else { return 0 }
+        let corners = [(x: 0, y: 0, stepX: 1, stepY: 1),
+                       (x: image.width - side, y: 0, stepX: -1, stepY: 1),
+                       (x: 0, y: image.height - side, stepX: 1, stepY: -1),
+                       (x: image.width - side, y: image.height - side, stepX: -1, stepY: -1)]
+        var reach = Int.max
+        for corner in corners {
+            guard let crop = image.cropping(to: CGRect(x: corner.x, y: corner.y, width: side, height: side)),
+                  let context = CGContext(data: nil, width: side, height: side,
+                                          bitsPerComponent: 8, bytesPerRow: side * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let pixels = context.data
+            else { return 0 }
+            context.draw(crop, in: CGRect(x: 0, y: 0, width: side, height: side))
+            // Rows run top down in the buffer, as in the picture.
+            let startX = corner.stepX > 0 ? 0 : side - 1
+            let startY = corner.stepY > 0 ? 0 : side - 1
+            guard let opaqueAt = (0..<side).first(where: { step in
+                let x = startX + step * corner.stepX
+                let y = startY + step * corner.stepY
+                return pixels.load(fromByteOffset: (y * side + x) * 4 + 3, as: UInt8.self) > 127
+            }) else { return 0 }
+            reach = min(reach, opaqueAt)
+        }
+        // The arc crosses the diagonal at r · (1 − 1/√2) from the corner.
+        return (CGFloat(reach) / (1 - 1 / 2.0.squareRoot())).rounded()
     }
 
     /// Gaussian blur radius in output pixels. Keeping it proportional makes
@@ -2204,6 +2965,127 @@ enum ScreenshotSupport {
         let rect: CGRect
         /// Line index, so copied selections keep their line breaks.
         let line: Int
+    }
+
+    /// Bands of the capture that text recognition reads one at a time, so a
+    /// tall capture never becomes one huge request. Neighboring bands share
+    /// some rows, because recognition misses a line cut by a band's edge, and
+    /// each band owns the rows up to the middle of what it shares.
+    /// `mergedRecognition` uses that seam to keep a word read twice once.
+    static func recognitionTiles(width: Int, height: Int) -> [(rect: CGRect, ownedRows: Range<CGFloat>)] {
+        let maximumTilePixels = 12_000_000
+        let tileHeight = min(height, max(512, min(4096, maximumTilePixels / max(width, 1))))
+        // Even, so the owned rows of two bands meet on the same row.
+        let overlap = tileHeight < height ? min(256, tileHeight / 4) & ~1 : 0
+        var tiles: [(rect: CGRect, ownedRows: Range<CGFloat>)] = []
+        var tileY = 0
+        while tileY < height {
+            let bandHeight = min(tileHeight, height - tileY)
+            let isLast = tileY + bandHeight >= height
+            tiles.append((CGRect(x: 0, y: tileY, width: width, height: bandHeight),
+                          CGFloat(tileY == 0 ? 0 : tileY + overlap / 2)
+                            ..< CGFloat(isLast ? height : tileY + bandHeight - overlap / 2)))
+            if isLast { break }
+            tileY += bandHeight - overlap
+        }
+        return tiles
+    }
+
+    /// A word one recognition band read, in image pixels. `rect` is nil when
+    /// recognition gave the word no box of its own, and its line's box then
+    /// stands in for it wherever text must be covered.
+    struct BandWord: Equatable {
+        let text: String
+        let rect: CGRect?
+        let lineBox: CGRect
+        let line: Int
+    }
+
+    /// Joins what each band read into the capture's words and the runs text
+    /// only blur areas cover. `reads` follows `tiles`, and nil marks a band
+    /// recognition could not read.
+    ///
+    /// Two bands read the rows they share, and each places a word there a few
+    /// pixels from where the other does, so neither guess alone can say which
+    /// band keeps it. A word both bands read is kept once, from the band that
+    /// owns the middle of the two guesses, and a word only one band read is
+    /// always kept. Runs also take the second guess near a seam, so the text
+    /// stays covered whichever guess was off. Runs stay nil unless every band
+    /// was read, so text only areas keep covering all of themselves. Words
+    /// come band by band, each in the band that owns its middle.
+    static func mergedRecognition(_ reads: [[BandWord]?],
+                                  tiles: [(rect: CGRect, ownedRows: Range<CGFloat>)])
+        -> (words: [RecognizedWord], runs: [CGRect]?) {
+        let bands = zip(tiles, reads).map { (tile: $0.0, words: $0.1 ?? []) }
+        var dropped = bands.map { [Bool](repeating: false, count: $0.words.count) }
+        for upper in bands.indices.dropLast() {
+            let lower = upper + 1
+            let shared = bands[lower].tile.rect.minY..<bands[upper].tile.rect.maxY
+            let seam = bands[upper].tile.ownedRows.upperBound
+            func sharedWords(_ band: Int) -> [(index: Int, rect: CGRect)] {
+                bands[band].words.indices.compactMap { index -> (index: Int, rect: CGRect)? in
+                    guard let rect = bands[band].words[index].rect,
+                          rect.maxY > shared.lowerBound, rect.minY < shared.upperBound
+                    else { return nil }
+                    return (index, rect)
+                }
+            }
+            var unpaired = sharedWords(lower)
+            for (index, rect) in sharedWords(upper) {
+                let text = bands[upper].words[index].text
+                // The other band's read of this word has the same text over
+                // at least half its height, or a box covering at least half of
+                // the smaller one. The same word on the next line is not it,
+                // or it would take the only read of a line one band missed.
+                let match = unpaired.indices.compactMap { candidate -> (candidate: Int, score: CGFloat)? in
+                    let other = unpaired[candidate].rect
+                    let common = rect.intersection(other)
+                    guard !common.isNull, common.width > 0, common.height > 0 else { return nil }
+                    let share = common.width * common.height
+                        / min(rect.width * rect.height, other.width * other.height)
+                    let sameText = bands[lower].words[unpaired[candidate].index].text == text
+                        && common.height >= min(rect.height, other.height) / 2
+                    guard sameText || share >= 0.5 else { return nil }
+                    return (candidate, share + (sameText ? 1 : 0))
+                }.max { $0.score < $1.score }
+                guard let match else { continue }
+                let other = unpaired.remove(at: match.candidate)
+                if (rect.midY + other.rect.midY) / 2 < seam {
+                    dropped[lower][other.index] = true
+                } else {
+                    dropped[upper][index] = true
+                }
+            }
+        }
+        // Kept words follow the band that owns each, so a word kept from
+        // the other band of a seam still copies among the lines around it.
+        var ownedWords = [[RecognizedWord]](repeating: [], count: bands.count)
+        var covered: [RecognizedWord] = []
+        for (index, band) in bands.enumerated() {
+            // Both guesses of a word near a seam become runs: each band's
+            // owned rows reach a quarter of the shared rows past the seam.
+            let above = index > 0
+                ? (bands[index - 1].tile.rect.maxY - band.tile.rect.minY) / 4 : 0
+            let below = index + 1 < bands.count
+                ? (band.tile.rect.maxY - bands[index + 1].tile.rect.minY) / 4 : 0
+            let nearOwned = (band.tile.ownedRows.lowerBound - above)
+                ..< (band.tile.ownedRows.upperBound + below)
+            for (position, word) in band.words.enumerated() {
+                guard let rect = word.rect else {
+                    covered.append(RecognizedWord(text: word.text, rect: word.lineBox, line: word.line))
+                    continue
+                }
+                let kept = !dropped[index][position]
+                let recognized = RecognizedWord(text: word.text, rect: rect, line: word.line)
+                if kept {
+                    let owner = bands.firstIndex { $0.tile.ownedRows.contains(rect.midY) } ?? index
+                    ownedWords[owner].append(recognized)
+                }
+                if kept || nearOwned.contains(rect.midY) { covered.append(recognized) }
+            }
+        }
+        let everyBandRead = reads.count == tiles.count && !reads.contains { $0 == nil }
+        return (ownedWords.flatMap { $0 }, everyBandRead ? textRuns(from: covered) : nil)
     }
 
     /// Words a selection drag touches, in reading order. A hairline drag
@@ -2446,5 +3328,18 @@ enum ScreenshotDefaultAction: String, CaseIterable {
     static var current: ScreenshotDefaultAction {
         let raw = UserDefaults.standard.string(forKey: DefaultsKey.screenshotDefaultAction) ?? ""
         return ScreenshotDefaultAction(rawValue: raw) ?? .none
+    }
+
+    /// Copy and Save and copy put every capture on the clipboard.
+    var copiesToClipboard: Bool { self == .copy || self == .saveAndCopy }
+
+    /// The same choice without its clipboard half. Turning automatic copy
+    /// off in Settings applies this, so Save and copy keeps saving.
+    var withoutCopy: ScreenshotDefaultAction {
+        switch self {
+        case .copy: return .none
+        case .saveAndCopy: return .save
+        case .none, .save, .edit: return self
+        }
     }
 }

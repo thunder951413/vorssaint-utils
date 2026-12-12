@@ -95,7 +95,7 @@ enum WindowSwitchMinimizedPlacement: String, CaseIterable {
 /// the user can still switch to the desktop/menu bar like the system switcher.
 struct SwitcherItem: Identifiable, Equatable {
     let id: String
-    let title: String
+    var title: String
     let appName: String
     /// The regular app represented by this entry. App grouping, icons, MRU,
     /// activation and quit actions use this process.
@@ -160,6 +160,12 @@ struct SwitcherItem: Identifiable, Equatable {
     /// to switch to. Those entries have no thumbnail to draw and no window to
     /// name, so several places have to present them differently.
     var isAppEntry: Bool { windowID == nil }
+
+    /// A hidden app follows the minimized-windows placement only when the
+    /// user explicitly opts in; an actually minimized window always does.
+    func isMinimizedForPlacement(treatHiddenAppsLikeMinimized: Bool) -> Bool {
+        isMinimized || (treatHiddenAppsLikeMinimized && isAppHidden)
+    }
 
     /// What the screen reader hears. An app entry replaces the window title
     /// with its state on screen, so the label has to carry that state too or

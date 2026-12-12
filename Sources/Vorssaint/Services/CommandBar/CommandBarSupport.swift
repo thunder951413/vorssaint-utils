@@ -3,7 +3,6 @@
 
 import CryptoKit
 import Foundation
-import Security
 
 enum CommandBarClipboardAccess {
     static func canUseHistory(captureEnabled: Bool, hasSavedItems: Bool) -> Bool {
@@ -40,6 +39,57 @@ enum CommandBarHome {
                             isPeeking: Bool) -> Bool {
         guard compact, !hasCategory, !isPeeking else { return false }
         return query.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+}
+
+/// The emoji grid key's state across the syncs that keep it in line with the
+/// person's choices. A sync that finds a combination macOS answers without the
+/// take-over it needs puts the key down and writes the toggle off; the reason
+/// outlives the sync that the toggle's own change causes, so Settings can still
+/// say why. Arming the key again, or the person changing or acknowledging the
+/// setting, is what retires it.
+struct CommandBarEmojiShortcutState: Equatable {
+    enum Resolution: Equatable {
+        /// The key claims its combination.
+        case armed
+        /// Nothing is asking for the key: the feature, the emoji source or the
+        /// person's toggle is off.
+        case off
+        /// macOS answers the combination and its take-over was never agreed:
+        /// the key stays down and the toggle is written off.
+        case switchedOffForTakeOver
+    }
+
+    /// True while Settings has a reason to show. Sticky across a sync that
+    /// only observes the toggle already off.
+    private(set) var switchedOff = false
+
+    mutating func resolve(wanted: Bool, sourceEnabled: Bool, available: Bool,
+                          mayArm: Bool) -> Resolution {
+        guard available, sourceEnabled, wanted else { return .off }
+        guard mayArm else {
+            switchedOff = true
+            return .switchedOffForTakeOver
+        }
+        switchedOff = false
+        return .armed
+    }
+
+    /// The person changed the key or acknowledged the reason: retire it. A sync
+    /// that finds the key still unable to arm states it again.
+    mutating func acknowledge() {
+        switchedOff = false
+    }
+}
+
+/// Whether a key that opens the bar or its grid is already registered, so the
+/// panel has to exist before the first press: a press that arrives first must
+/// find a field, not build one while its own keys go to the app in front. App
+/// shortcuts launch without the panel and are not part of this.
+enum CommandBarPanelPreparation {
+    static func needsPanel(fieldKeyIsLive: Bool, gridKeyIsLive: Bool,
+                           promptRowKeyIsLive: Bool) -> Bool {
+        fieldKeyIsLive || gridKeyIsLive || promptRowKeyIsLive
     }
 }
 
@@ -195,7 +245,7 @@ enum CommandBarSearch {
     /// installed app carries a left-to-right mark in front of its name, and a
     /// single invisible character was enough to stop the app from being an
     /// exact match for its own name and sink it below everything else.
-    private static func strippingInvisibles(_ value: String) -> String {
+    static func strippingInvisibles(_ value: String) -> String {
         guard value.unicodeScalars.contains(where: isInvisible) else { return value }
         return String(String.UnicodeScalarView(value.unicodeScalars.filter { !isInvisible($0) }))
     }
@@ -211,6 +261,7 @@ enum CommandBarSearch {
     /// title without a Han character gets nothing because romanizing it would
     /// only repeat the title.
     static func pinyinKeywords(_ title: String) -> String {
+        guard title.utf8.contains(where: { $0 >= 0x80 }) else { return "" }
         let romanized = NSMutableString(string: title)
         guard CFStringTransform(romanized, nil, kCFStringTransformMandarinLatin, false),
               romanized as String != title else { return "" }
@@ -240,6 +291,20 @@ enum CommandBarSearch {
     /// keep a heavy, rare command out of the list until it is asked for, in
     /// every language: the verb is whatever the format says around the name,
     /// and languages written without spaces match by containment.
+    static func matchesVerb(_ query: String, in formats: [String]) -> Bool {
+        formats.contains { format in
+            if matchesVerb(query, in: format) { return true }
+            // Japanese can place the verb directly after the app name. Match
+            // the format's fixed ends too, without admitting a name alone.
+            let pieces = format.components(separatedBy: "%@")
+            guard pieces.count == 2 else { return false }
+            let prefix = normalized(pieces[0]), suffix = normalized(pieces[1])
+            guard !prefix.isEmpty || !suffix.isEmpty else { return false }
+            let text = normalized(query)
+            return text.hasPrefix(prefix) && text.hasSuffix(suffix)
+        }
+    }
+
     static func matchesVerb(_ query: String, in format: String) -> Bool {
         let verb = normalized(format.replacingOccurrences(of: "%@", with: " "))
             .trimmingCharacters(in: .whitespaces)
@@ -255,6 +320,16 @@ enum CommandBarSearch {
             if verb.contains(token) { return true }
         }
         return false
+    }
+
+    /// Where a color typed on its own goes in the list. It leads, unless a row
+    /// already there spells what was typed: "#1234" is also an issue number
+    /// and "#cafe" a channel someone copied, and Return must still reach
+    /// those. The swatch then sits right under the first row.
+    static func colorPreviewIndex(rowTitles: [String], query: String) -> Int {
+        let typed = normalized(query)
+        guard !typed.isEmpty else { return 0 }
+        return rowTitles.contains { normalized($0).contains(typed) } ? 1 : 0
     }
 
     static func matches(title: String, keywords: String = "", query: String) -> Bool {
@@ -275,15 +350,54 @@ enum CommandBarSearch {
     static func score(normalizedTitle: String,
                       normalizedKeywords: String,
                       normalizedQuery: String) -> Int? {
+        score(normalizedTitle: normalizedTitle,
+              normalizedKeywords: normalizedKeywords,
+              normalizedQuery: normalizedQuery,
+              tokens: QueryToken.tokens(of: normalizedQuery))
+    }
+
+    /// A query token, measured once per keystroke rather than once per row:
+    /// the ranking asks every row about the same few letters.
+    private struct QueryToken {
+        let text: String
+        let count: Int
+        let utf8: [UInt8]
+        let isASCII: Bool
+        /// Digit tokens are values, never typos.
+        let isFuzzy: Bool
+
+        init(_ text: Substring) {
+            self.text = String(text)
+            count = text.count
+            utf8 = Array(text.utf8)
+            isASCII = utf8.allSatisfy { $0 < 0x80 }
+            isFuzzy = !text.allSatisfy(\.isNumber)
+        }
+
+        static func tokens(of normalizedQuery: String) -> [QueryToken] {
+            normalizedQuery.split(separator: " ").map(QueryToken.init)
+        }
+    }
+
+    private static func score(normalizedTitle: String,
+                              normalizedKeywords: String,
+                              normalizedQuery: String,
+                              tokens: [QueryToken]) -> Int? {
         guard !normalizedQuery.isEmpty else { return nil }
         let haystack = normalizedKeywords.isEmpty
             ? normalizedTitle
             : normalizedTitle + " " + normalizedKeywords
-        let words = haystack.split(separator: " ").map(String.init)
+        let words = haystack.split(separator: " ")
+        // In ASCII one byte is one character, so the token passes below can
+        // compare bytes and skip grapheme breaking. Most rows are ASCII and
+        // most of them match nothing, which is exactly the row that runs
+        // every pass.
+        let haystackIsASCII = haystack.utf8.allSatisfy { $0 < 0x80 }
 
         var score = 0
-        for token in normalizedQuery.split(separator: " ").map(String.init) {
-            guard let tokenScore = bestTokenScore(token, in: words, haystack: haystack) else {
+        for token in tokens {
+            guard let tokenScore = bestTokenScore(token, in: words, haystack: haystack,
+                                                  ascii: haystackIsASCII && token.isASCII) else {
                 return nil
             }
             score += tokenScore
@@ -306,11 +420,13 @@ enum CommandBarSearch {
     /// stay where the catalog put them.
     static func rankedIndexes(candidates: [CommandBarCandidate], matching query: String) -> [Int] {
         let normalizedQuery = normalized(query)
+        let tokens = QueryToken.tokens(of: normalizedQuery)
         let scored: [(index: Int, priority: Int, tier: Int, score: Int, position: Int)] = candidates.enumerated()
             .compactMap { position, candidate in
                 guard let base = score(normalizedTitle: candidate.normalizedTitle,
                                        normalizedKeywords: candidate.normalizedKeywords,
-                                       normalizedQuery: normalizedQuery) else { return nil }
+                                       normalizedQuery: normalizedQuery,
+                                       tokens: tokens) else { return nil }
                 let tier = matchTier(title: candidate.normalizedTitle,
                                      keywords: candidate.normalizedKeywords,
                                      query: normalizedQuery)
@@ -327,6 +443,51 @@ enum CommandBarSearch {
             .map(\.index)
     }
 
+    /// A feature's own rows keep one order whatever their titles score: its
+    /// main command, then its presets, then its Settings page. Ranked by title
+    /// alone, the page named exactly like the feature led, the presets that
+    /// start with its name came next, and the switch the person came for was
+    /// last. The rows trade places among the slots they already hold, so
+    /// nothing else moves, and a row chosen on purpose, by a name or a habit,
+    /// keeps its place while the rest still keep their order around it.
+    /// A feature's generated switch counts as its main command, and a page
+    /// of its own, named as the feature is, as its Settings page.
+    /// `id` and `priority` read a candidate by its index.
+    static func featureOrdered(_ ranked: [Int], id: (Int) -> String, priority: (Int) -> Int) -> [Int] {
+        // The feature a row belongs to, and its turn among that feature's rows.
+        func role(_ id: String) -> (feature: Substring, turn: Int)? {
+            if id.hasPrefix("settings.feature.") { return (id.dropFirst("settings.feature.".count), 2) }
+            if id.hasPrefix("settings.") {
+                let page = id.dropFirst("settings.".count)
+                return page.contains(".") ? nil : (page, 2)
+            }
+            if id.hasPrefix("toggle.") {
+                let name = id.dropFirst("toggle.".count)
+                return (name.split(separator: ".", maxSplits: 1).first ?? name, 0)
+            }
+            guard id.hasPrefix("action.") else { return nil }
+            let name = id.dropFirst("action.".count)
+            guard let dot = name.firstIndex(of: ".") else { return (name, 0) }
+            return (name[..<dot], 1)
+        }
+        var slots: [Substring: [Int]] = [:]
+        for (position, index) in ranked.enumerated() where priority(index) == 0 {
+            guard let role = role(id(index)) else { continue }
+            slots[role.feature, default: []].append(position)
+        }
+        var result = ranked
+        for positions in slots.values where positions.count > 1 {
+            let members = positions.map { ranked[$0] }
+            // Rows with the same turn keep the order they ranked in.
+            let ordered = members.enumerated().sorted {
+                let first = role(id($0.element))?.turn ?? 0, second = role(id($1.element))?.turn ?? 0
+                return first != second ? first < second : $0.offset < $1.offset
+            }.map(\.element)
+            for (slot, index) in zip(positions, ordered) { result[slot] = index }
+        }
+        return result
+    }
+
     /// Broad text quality is compared before passive signals such as usage and
     /// source preference. Explicit aliases and learned query choices arrive as
     /// priority instead, because they record what the person actually meant.
@@ -338,35 +499,70 @@ enum CommandBarSearch {
         return 1
     }
 
-    private static func bestTokenScore(_ token: String, in words: [String], haystack: String) -> Int? {
+    private static func bestTokenScore(_ token: QueryToken, in words: [Substring],
+                                       haystack: String, ascii: Bool) -> Int? {
         var best: Int?
         for word in words {
-            if word == token { return 140 }
-            if word.hasPrefix(token) { best = max(best ?? 0, 80) }
+            if ascii {
+                if word.utf8.elementsEqual(token.utf8) { return 140 }
+                if word.utf8.starts(with: token.utf8) { best = max(best ?? 0, 80) }
+            } else {
+                if word == token.text { return 140 }
+                if word.hasPrefix(token.text) { best = max(best ?? 0, 80) }
+            }
         }
-        if best == nil, haystack.contains(token) { best = 44 }
+        if best == nil, ascii ? asciiContains(haystack, token.utf8) : haystack.contains(token.text) {
+            best = 44
+        }
         // Fuzzy passes only rescue typing mistakes, so they need some length
         // to bite on; two letters matching half the catalog helps no one.
-        // Digit tokens are values, never typos.
-        if best == nil, token.count >= 3, !token.allSatisfy(\.isNumber) {
-            for word in words where isSubsequence(token, of: word) {
-                best = 24
-                break
-            }
+        guard best == nil, token.isFuzzy, token.count >= 3 else { return best }
+        // Each pass rules a word out by its length before reading it: in
+        // ASCII the byte count is the character count, and it costs nothing.
+        for word in words {
+            let matched = ascii
+                ? word.utf8.count >= token.count && asciiIsSubsequence(token.utf8, of: word.utf8)
+                : isSubsequence(token.text, of: String(word))
+            if matched { return 24 }
         }
-        if best == nil, token.count >= 3, !token.allSatisfy(\.isNumber) {
-            for word in words where isAdjacentTransposition(token, word) {
-                best = 16
-                break
-            }
+        for word in words {
+            let matched = ascii
+                ? word.utf8.count == token.count && adjacentTransposition(token.utf8, Array(word.utf8))
+                : isAdjacentTransposition(token.text, String(word))
+            if matched { return 16 }
         }
-        if best == nil, token.count >= 4, !token.allSatisfy(\.isNumber) {
-            for word in words where withinOneEdit(token, word) {
-                best = 16
-                break
-            }
+        guard token.count >= 4 else { return nil }
+        for word in words {
+            let matched = ascii
+                ? abs(word.utf8.count - token.count) <= 1 && oneEditApart(token.utf8, Array(word.utf8))
+                : withinOneEdit(token.text, String(word))
+            if matched { return 16 }
         }
-        return best
+        return nil
+    }
+
+    private static func asciiContains(_ haystack: String, _ needle: [UInt8]) -> Bool {
+        haystack.utf8.withContiguousStorageIfAvailable { bytesContain($0, needle) }
+            ?? bytesContain(Array(haystack.utf8), needle)
+    }
+
+    private static func bytesContain<Bytes: RandomAccessCollection>(_ bytes: Bytes, _ needle: [UInt8]) -> Bool
+    where Bytes.Element == UInt8, Bytes.Index == Int {
+        guard !needle.isEmpty else { return true }
+        guard needle.count <= bytes.count else { return false }
+        let first = needle[0]
+        for start in 0...(bytes.count - needle.count) where bytes[start] == first {
+            var offset = 1
+            while offset < needle.count, bytes[start + offset] == needle[offset] { offset += 1 }
+            if offset == needle.count { return true }
+        }
+        return false
+    }
+
+    private static func asciiIsSubsequence(_ needle: [UInt8], of word: Substring.UTF8View) -> Bool {
+        var next = 0
+        for byte in word where next < needle.count && byte == needle[next] { next += 1 }
+        return next == needle.count
     }
 
     /// The positions to keep when ids repeat: the first of each, in order.
@@ -432,7 +628,10 @@ enum CommandBarSearch {
 
     /// True only when one neighboring pair was typed in reverse order.
     static func isAdjacentTransposition(_ first: String, _ second: String) -> Bool {
-        let a = Array(first), b = Array(second)
+        adjacentTransposition(Array(first), Array(second))
+    }
+
+    private static func adjacentTransposition<T: Equatable>(_ a: [T], _ b: [T]) -> Bool {
         guard a.count == b.count else { return false }
         var firstMismatch: Int?
         var swapped = false
@@ -452,7 +651,10 @@ enum CommandBarSearch {
     /// True when the strings are at most one substitution, insertion,
     /// deletion or adjacent swap apart.
     static func withinOneEdit(_ first: String, _ second: String) -> Bool {
-        let a = Array(first), b = Array(second)
+        oneEditApart(Array(first), Array(second))
+    }
+
+    private static func oneEditApart<T: Equatable>(_ a: [T], _ b: [T]) -> Bool {
         if abs(a.count - b.count) > 1 { return false }
         if a == b { return true }
         var i = 0, j = 0
@@ -549,7 +751,7 @@ extension CommandBarSearch {
 }
 
 /// How often and how recently one command ran. Query habits reuse it behind
-/// keyed digests; what the person typed is never written anywhere.
+/// keyed digests; the typed query itself is never written anywhere.
 struct CommandBarUse: Codable, Equatable {
     var count: Int
     var lastUsed: Double
@@ -653,9 +855,8 @@ enum CommandBarUsage {
     }
 }
 
-/// Which durable result won after a typed query. Preferences hold only keyed
-/// digests of query prefixes; the per-install key lives separately in the
-/// Keychain.
+/// Which result won after a typed query. Only bounded, keyed query digests and
+/// row identities are saved locally; the typed query is never stored verbatim.
 enum CommandBarQueryHabits {
     typealias Store = [String: [String: CommandBarUse]]
 
@@ -741,18 +942,8 @@ enum CommandBarQueryHabits {
         }
     }
 
-    static func prepare(_ query: String) -> PreparedQuery {
-        var cache = PreparationCache()
-        return prepare(query, cache: &cache)
-    }
-
-    static func prepare(_ query: String,
-                        cache: inout PreparationCache) -> PreparedQuery {
-        prepare(query, key: installationKeyCache.cachedKey, cache: &cache)
-    }
-
-    /// Injectable so the storage and ranking rules stay deterministic in
-    /// tests without reading or writing the person's Keychain.
+    /// Injectable so storage and ranking stay deterministic in tests without
+    /// touching the person's preferences.
     static func prepare(_ query: String, key: Data) -> PreparedQuery {
         var cache = PreparationCache()
         return prepare(query, key: key, cache: &cache)
@@ -822,123 +1013,9 @@ enum CommandBarQueryHabits {
         choices.values.map(\.lastUsed).max() ?? 0
     }
 
-    /// Starts the only Keychain work used by query learning. Search and
-    /// selection read the memory cache without waiting for this queue.
-    static func warmInstallationKey(_ whenReady: (() -> Void)? = nil) {
-        installationKeyCache.warm(whenReady)
-    }
-
-    static func removeInstallationKey() {
-        installationKeyCache.stopAndRemove {
-            _ = SecItemDelete([
-                kSecClass: kSecClassGenericPassword,
-                kSecAttrService: keyService,
-                kSecAttrAccount: keyAccount,
-            ] as CFDictionary)
-        }.wait()
-    }
-
-    // Developer and official installations must never share or delete each
-    // other's key; their learned choices already live in separate preferences.
-    static func installationKeyService(bundleID: String) -> String {
-        bundleID + ".command-bar-query-habits"
-    }
-
-    private static let keyService = installationKeyService(
-        bundleID: Bundle.main.bundleIdentifier ?? "com.vorssaint.utils")
-    private static let keyAccount = "hmac-key"
-
-    private static let installationKeyCache = CommandBarQueryHabitKeyCache {
-        loadInstallationKey(using: liveKeyStore)
-    }
-
-    static func loadInstallationKey(using store: CommandBarQueryHabitKeyStore) -> Data? {
-        switch store.read() {
-        case (errSecSuccess, let data) where data?.count == 32:
-            return data
-        case (errSecSuccess, _):
-            return repairInstallationKey(using: store)
-        case (errSecItemNotFound, _):
-            return createInstallationKey(using: store)
-        default:
-            return nil
-        }
-    }
-
-    private static func createInstallationKey(
-        using store: CommandBarQueryHabitKeyStore
-    ) -> Data? {
-        guard let generated = store.randomKey(), generated.count == 32 else { return nil }
-        switch store.add(generated) {
-        case errSecSuccess:
-            return persistedKey(using: store)
-        case errSecDuplicateItem:
-            let raced = store.read()
-            if raced.0 == errSecSuccess, raced.1?.count == 32 { return raced.1 }
-            guard raced.0 == errSecSuccess else { return nil }
-            return repairInstallationKey(using: store, replacement: generated)
-        default:
-            return nil
-        }
-    }
-
-    private static func repairInstallationKey(
-        using store: CommandBarQueryHabitKeyStore,
-        replacement: Data? = nil
-    ) -> Data? {
-        guard let generated = replacement ?? store.randomKey(), generated.count == 32,
-              store.update(generated) == errSecSuccess
-        else { return nil }
-        return persistedKey(using: store)
-    }
-
-    private static func persistedKey(using store: CommandBarQueryHabitKeyStore) -> Data? {
-        let stored = store.read()
-        guard stored.0 == errSecSuccess, stored.1?.count == 32 else { return nil }
-        return stored.1
-    }
-
-    private static let liveKeyStore = CommandBarQueryHabitKeyStore(
-        read: {
-            let lookup: [CFString: Any] = [
-                kSecClass: kSecClassGenericPassword,
-                kSecAttrService: keyService,
-                kSecAttrAccount: keyAccount,
-                kSecReturnData: true,
-                kSecMatchLimit: kSecMatchLimitOne,
-            ]
-            var item: CFTypeRef?
-            let status = SecItemCopyMatching(lookup as CFDictionary, &item)
-            return (status, item as? Data)
-        },
-        randomKey: {
-            var bytes = [UInt8](repeating: 0, count: 32)
-            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess
-            else { return nil }
-            return Data(bytes)
-        },
-        add: { data in
-            SecItemAdd([
-                kSecClass: kSecClassGenericPassword,
-                kSecAttrService: keyService,
-                kSecAttrAccount: keyAccount,
-                kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-                kSecValueData: data,
-            ] as CFDictionary, nil)
-        },
-        update: { data in
-            let identity: [CFString: Any] = [
-                kSecClass: kSecClassGenericPassword,
-                kSecAttrService: keyService,
-                kSecAttrAccount: keyAccount,
-            ]
-            return SecItemUpdate(identity as CFDictionary,
-                                 [kSecValueData: data] as CFDictionary)
-        })
 }
 
-/// One decoded copy of learned result choices. The service reloads this when a
-/// presentation starts and ranking only reads the already-decoded dictionary.
+/// Decoded query choices, kept in memory while ranking and saved on changes.
 struct CommandBarQueryHabitStoreCache {
     private(set) var store: CommandBarQueryHabits.Store = [:]
 
@@ -964,98 +1041,20 @@ struct CommandBarQueryHabitStoreCache {
     }
 }
 
-struct CommandBarQueryHabitKeyStore {
-    let read: () -> (OSStatus, Data?)
-    let randomKey: () -> Data?
-    let add: (Data) -> OSStatus
-    let update: (Data) -> OSStatus
-}
-
-/// A failed load returns to idle so a later panel opening can retry. Loading
-/// never blocks a caller: only a valid persisted key enters the ready state.
-final class CommandBarQueryHabitKeyCache {
-    private enum State {
-        case idle
-        case loading
-        case ready(Data)
-        case stopped
-    }
-
-    private let lock = NSLock()
-    private let queue: DispatchQueue
-    private let load: () -> Data?
-    private var state = State.idle
-    private var readinessCallbacks: [() -> Void] = []
-
-    init(queue: DispatchQueue = DispatchQueue(
-            label: "org.vorssaint.command-bar-query-habit-key",
-            qos: .utility),
-         load: @escaping () -> Data?) {
-        self.queue = queue
-        self.load = load
-    }
-
-    var cachedKey: Data? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard case .ready(let key) = state else { return nil }
+enum CommandBarLearning {
+    /// Keep one random key on this Mac so saved query digests mean the same
+    /// thing after a relaunch. A missing or damaged key invalidates old digests.
+    static func installationKey(in defaults: UserDefaults = .standard) -> Data {
+        if let raw = defaults.string(forKey: DefaultsKey.commandBarQueryHabitKey),
+           let key = Data(base64Encoded: raw), key.count == 32 {
+            return key
+        }
+        let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        defaults.removeObject(forKey: DefaultsKey.commandBarQueryHabits)
+        defaults.set(key.base64EncodedString(), forKey: DefaultsKey.commandBarQueryHabitKey)
         return key
     }
 
-    func warm(_ whenReady: (() -> Void)? = nil) {
-        lock.lock()
-        if case .stopped = state {
-            lock.unlock()
-            return
-        }
-        if case .ready = state {
-            lock.unlock()
-            whenReady?()
-            return
-        }
-        if let whenReady { readinessCallbacks.append(whenReady) }
-        guard case .idle = state else {
-            lock.unlock()
-            return
-        }
-        state = .loading
-
-        queue.async { [self] in
-            let key = load()
-            lock.lock()
-            guard case .loading = state else {
-                lock.unlock()
-                return
-            }
-            let callbacks: [() -> Void]
-            if let key, key.count == 32 {
-                state = .ready(key)
-                callbacks = readinessCallbacks
-            } else {
-                state = .idle
-                callbacks = []
-            }
-            readinessCallbacks = []
-            lock.unlock()
-            callbacks.forEach { $0() }
-        }
-        lock.unlock()
-    }
-
-    /// Stop before enqueueing deletion, so an in-flight load cannot restore
-    /// the key or notify callers after uninstall has removed it.
-    func stopAndRemove(_ remove: @escaping () -> Void) -> DispatchWorkItem {
-        lock.lock()
-        state = .stopped
-        readinessCallbacks = []
-        let removal = DispatchWorkItem(block: remove)
-        queue.async(execute: removal)
-        lock.unlock()
-        return removal
-    }
-}
-
-enum CommandBarLearning {
     static func forgetAll(in defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: DefaultsKey.commandBarUsage)
         defaults.removeObject(forKey: DefaultsKey.commandBarQueryHabits)
@@ -1077,5 +1076,42 @@ enum CommandBarCompletion {
                                  completedValue: String?,
                                  afterChangingTo value: String) -> String? {
         value == completedValue ? original : nil
+    }
+}
+
+enum CommandBarAppSort {
+    enum Column { case name, alias, shortcut, pinned }
+
+    static func sorted<Item>(_ items: [Item], by column: Column, ascending: Bool,
+                             title: (Item) -> String, key: (Item) -> String,
+                             aliases: [String: String], shortcuts: [String: GlobalShortcut],
+                             pins: Set<String>) -> [Item] {
+        func text(_ item: Item) -> String? {
+            switch column {
+            case .name: return title(item)
+            case .alias: return aliases[key(item)].flatMap { $0.isEmpty ? nil : $0 }
+            case .shortcut: return shortcuts[key(item)]?.displayString
+            case .pinned: return nil
+            }
+        }
+        func byTitle(_ lhs: Item, _ rhs: Item) -> Bool {
+            title(lhs).localizedStandardCompare(title(rhs)) == .orderedAscending
+        }
+        return items.sorted { lhs, rhs in
+            if column == .pinned {
+                let left = pins.contains(key(lhs)), right = pins.contains(key(rhs))
+                if left != right { return ascending ? left : right }
+                return byTitle(lhs, rhs)
+            }
+            switch (text(lhs), text(rhs)) {
+            case (nil, nil): return byTitle(lhs, rhs)
+            case (nil, _): return false
+            case (_, nil): return true
+            case let (left?, right?):
+                let order = left.localizedStandardCompare(right)
+                if order == .orderedSame { return byTitle(lhs, rhs) }
+                return ascending ? order == .orderedAscending : order == .orderedDescending
+            }
+        }
     }
 }

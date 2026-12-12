@@ -29,17 +29,27 @@ enum LocalizationFeatureContractTests {
             let values = Mirror(reflecting: strings).children.compactMap { $0.value as? String }
             suite.expect(values.allSatisfy { !$0.contains("\u{2014}") },
                    "no em-dash in visible strings (\(language.rawValue))")
+            suite.expect(!strings.switcherMinimizedPlacementLabel.isEmpty
+                   && !strings.switcherTreatHiddenAppsLikeMinimized.isEmpty,
+                   "the minimized-window picker and separate hidden-app choice are labeled "
+                   + "(\(language.rawValue))")
+            suite.expect(!strings.homebrewGroupDependencies.isEmpty,
+                   "the installed-package grouping choice is labeled (\(language.rawValue))")
+            suite.expect(strings.micMuteCaption.contains("Siri"),
+                   "Mic Mute explains the Siri coverage limit (\(language.rawValue))")
         }
+        suite.expect(Strings.enUS.micMutedHUD == "Mic Mute on"
+                && Strings.enUS.micUnmutedHUD == "Mic Mute off",
+               "microphone notices report the feature state without certifying silence")
         // Quotation marks are part of looking native and each language has its
-        // own. Checked against what the system itself ships on this Mac: French
-        // and Russian use the angled pair, German pairs a low opening mark with
+        // own. Checked against what the system itself ships on this Mac: French,
+        // Russian and Ukrainian use the angled pair, German pairs a low opening mark with
         // a high closing one, and every other language here uses the curly
         // pair. Spanish, Italian, Portuguese and Turkish had picked up the
         // angled pair, which reads as a translation from somewhere else.
         // A label that says work is under way ends with the ellipsis character,
-        // the way the system's own do, not with three periods. Ten of the
-        // thirteen languages had the periods while three already had the
-        // character, which is the tell that it was never a decision.
+        // the way the system's own do, not with three periods. Earlier catalogs
+        // differed on this, so it was not an intentional language choice.
         for (language, strings) in localizedStrings {
             let working = [strings.homebrewOperationPreparing, strings.homebrewOperationDownloading,
                            strings.homebrewOperationInstalling, strings.homebrewOperationUninstalling,
@@ -51,18 +61,20 @@ enum LocalizationFeatureContractTests {
         for (language, strings) in localizedStrings {
             let values = Mirror(reflecting: strings).children.compactMap { $0.value as? String }
             let anglesUsed = values.contains { $0.contains("«") || $0.contains("»") }
-            suite.expect(anglesUsed == (language == .fr || language == .ru),
-                   "only French and Russian quote with angled marks (\(language.rawValue))")
+            suite.expect(anglesUsed == (language == .fr || language == .ru || language == .uk),
+                   "only French, Russian and Ukrainian quote with angled marks (\(language.rawValue))")
             let lowOpenUsed = values.contains { $0.contains("„") }
-            suite.expect(lowOpenUsed == (language == .de),
-                   "only German opens a quote with the low mark (\(language.rawValue))")
+            suite.expect(lowOpenUsed == (language == .de || language == .sk),
+                   "only German and Slovak open a quote with the low mark (\(language.rawValue))")
         }
         for (language, strings) in localizedStrings {
             let prefix = "localization \(language.rawValue)"
             suite.expect(!strings.smoothScrollStepLabel.isEmpty
                    && !strings.smoothScrollResponseLabel.isEmpty
+                   && !strings.smoothScrollCoastLabel.isEmpty
                    && !strings.smoothScrollStepLabel.contains("—")
-                   && !strings.smoothScrollResponseLabel.contains("—"),
+                   && !strings.smoothScrollResponseLabel.contains("—")
+                   && !strings.smoothScrollCoastLabel.contains("—"),
                    "\(prefix) smooth scrolling controls are present without em dash")
             expectFormat(strings.secureInputHeldFormat, ["@"], "\(prefix) secure input holder format")
             expectFormat(strings.secureInputRevealFormat, ["@"], "\(prefix) secure input reveal format")
@@ -70,11 +82,45 @@ enum LocalizationFeatureContractTests {
                    && !strings.secureInputUnattributed.isEmpty
                    && !strings.secureInputUnidentified.isEmpty,
                    "\(prefix) secure input copy is translated")
+            // The switcher's captions explain a macOS switcher on ⌘Tab, not
+            // typing, so each names the shortcut it is about.
+            expectFormat(strings.secureInputSwitcherHeldFormat, ["@"],
+                         "\(prefix) switcher secure input holder format")
+            suite.expect([strings.secureInputSwitcherHeldFormat, strings.secureInputSwitcherUnattributed,
+                          strings.secureInputSwitcherUnidentified].allSatisfy { $0.contains("⌘Tab") },
+                   "\(prefix) switcher secure input copy names ⌘Tab")
+            // macOS records the app that was active when secure input turned
+            // on, never the one holding it, so the switcher page gives the
+            // typing pages' advice for the same state and offers that app in
+            // the same words.
+            let advice = { (text: String) -> String in
+                text.components(separatedBy: CharacterSet(charactersIn: ".。"))
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .last { !$0.isEmpty } ?? ""
+            }
+            suite.expect(!advice(strings.secureInputHeldFormat).isEmpty
+                   && !advice(strings.secureInputUnattributed).isEmpty
+                   && strings.secureInputSwitcherHeldFormat.contains(advice(strings.secureInputHeldFormat))
+                   && strings.secureInputSwitcherUnattributed.contains(advice(strings.secureInputUnattributed)),
+                   "\(prefix) switcher secure input captions give the typing captions' advice")
+            if language == .enUS {
+                let attribution = strings.secureInputHeldFormat.components(separatedBy: ", so ").first ?? ""
+                suite.expect(attribution.contains("was the active app")
+                       && strings.secureInputSwitcherHeldFormat.hasPrefix(attribution),
+                       "the switcher page offers the recorded app as a lead, never as the holder")
+            }
             suite.expect(strings.quickToolsTab == strings.launcherName,
                    "\(prefix) Quick panel keeps the same name in Settings")
             expectFormat(strings.cutMovedPluralFormat, ["d"], "\(prefix) cut plural format")
             expectFormat(strings.uninstallerSelectedFormat, ["d", "d"], "\(prefix) uninstaller selected format")
             expectFormat(strings.uninstallerFreedFormat, ["@"], "\(prefix) uninstaller freed format")
+            for format in [strings.uninstallerRefusedSystemFormat, strings.uninstallerRefusedSharedFormat,
+                           strings.uninstallerRefusedNestedFormat, strings.uninstallerRefusedSelfFormat,
+                           strings.uninstallerRefusedLinkFormat, strings.uninstallerRefusedUnidentifiedFormat] {
+                expectFormat(format, ["@"], "\(prefix) uninstaller refusal format")
+            }
+            expectFormat(strings.uninstallerRefusedNotApp, [], "\(prefix) uninstaller not-an-app note")
+            expectFormat(strings.uninstallerPickerHiddenNote, [], "\(prefix) uninstaller unlisted apps note")
             expectFormat(strings.shelfSelectedFormat, ["d"], "\(prefix) shelf selection format")
             suite.expect(!strings.shelfClearOnClose.isEmpty
                    && !strings.shelfClearOnCloseCaption.isEmpty
@@ -138,6 +184,12 @@ enum LocalizationFeatureContractTests {
                    && !strings.switcherAppearanceDelay.contains("—")
                    && !strings.switcherAppearanceDelayCaption.contains("—"),
                    "\(prefix) App Switcher appearance-delay labels are present without em dash")
+            suite.expect(!strings.switcherMaxColumns.isEmpty
+                   && !strings.switcherMaxColumnsCaption.isEmpty
+                   && !strings.switcherMaxColumnsAuto.isEmpty
+                   && !strings.switcherMaxColumns.contains("—")
+                   && !strings.switcherMaxColumnsCaption.contains("—"),
+                   "\(prefix) App Switcher max-columns labels are present without em dash")
             suite.expect(!strings.switcherWindowlessApps.isEmpty
                    && !strings.switcherWindowlessApps.contains("—"),
                    "\(prefix) App Switcher windowless apps title is present without em dash")
@@ -156,6 +208,8 @@ enum LocalizationFeatureContractTests {
                    && !strings.switcherWindowlessAppsFinder.contains("—")
                    && !strings.switcherWindowlessAppsAll.contains("—"),
                    "\(prefix) App Switcher windowless apps choices are all present without em dash")
+            expectFormat(strings.switcherWindowlessAppsLockedFormat, ["@"],
+                         "\(prefix) App Switcher windowless apps locked reason names the shortcut takeover")
             suite.expect(!strings.diskAvailable.isEmpty
                    && !strings.diskPurgeable.isEmpty
                    && !strings.diskAvailable.contains("—")
@@ -170,6 +224,10 @@ enum LocalizationFeatureContractTests {
             suite.expect(!strings.dockPreviewBackgroundOpacityCaption.isEmpty
                    && !strings.dockPreviewBackgroundOpacityCaption.contains("—"),
                    "\(prefix) Dock Preview background caption is present without em dash")
+            suite.expect(!strings.dockPreviewBackgroundOpacityGlassCaption.isEmpty
+                   && !strings.dockPreviewBackgroundOpacityGlassCaption.contains("—")
+                   && strings.dockPreviewBackgroundOpacityGlassCaption != strings.dockPreviewBackgroundOpacityCaption,
+                   "\(prefix) Dock Preview background explains why Liquid Glass turns it off")
             suite.expect(!strings.dockPreviewCurrentSpaceOnlyCaption.isEmpty
                    && !strings.dockPreviewCurrentSpaceOnlyCaption.contains("—")
                    && strings.dockPreviewCurrentSpaceOnlyCaption != strings.switcherCurrentSpaceOnlyCaption,
@@ -190,6 +248,8 @@ enum LocalizationFeatureContractTests {
                    "\(prefix) Dock Preview quit-on-close labels are present without em dash")
             suite.expect(!strings.switcherShortcutHintApps.isEmpty, "\(prefix) App Switcher app shortcut hint is present")
             suite.expect(!strings.switcherShortcutHintWindows.isEmpty, "\(prefix) App Switcher window shortcut hint is present")
+            suite.expect(GlobalShortcutRole.switcher.title(strings) != strings.switcherSection,
+                   "\(prefix) the cross-app switcher shortcut is named for apps, not after the window switcher")
             suite.expect(!strings.networkApps.isEmpty, "\(prefix) network app usage title is present")
             suite.expect(!strings.networkAppsIdle.isEmpty, "\(prefix) network app idle text is present")
             suite.expect(!strings.monitorOpenActivityMonitor.isEmpty
@@ -221,7 +281,9 @@ enum LocalizationFeatureContractTests {
                    "\(prefix) the waiting cap stays short enough for the field")
             let ocrStrings = [strings.ocrRemoveLineBreaksToggle, strings.ocrRemoveLineBreaksCaption,
                               strings.ocrQRToggle, strings.ocrQRCaption, strings.ocrQRCopied,
-                              strings.qrResultTitle, strings.qrResultCopy, strings.qrResultOpen]
+                              strings.qrResultTitle, strings.qrResultCopy, strings.qrResultOpen,
+                              strings.qrScanName, strings.qrScanCaption, strings.qrScanNone,
+                              strings.copiedToClipboard]
             suite.expect(ocrStrings.allSatisfy { !$0.isEmpty && !$0.contains("—") },
                    "\(prefix) screen OCR strings are present without em dash")
             let cleaningStrings = [strings.cleaningKeepScreenVisibleToggle, strings.cleaningKeepScreenVisibleCaption,
@@ -412,7 +474,9 @@ enum LocalizationFeatureContractTests {
             ("finderRenameDefault", GlobalShortcut.finderRenameDefault),
             ("keepAwakeDefault", GlobalShortcut.keepAwakeDefault),
             ("micMuteDefault", GlobalShortcut.micMuteDefault),
+            ("notchDefault", GlobalShortcut.notchDefault),
             ("pastePlainDefault", GlobalShortcut.pastePlainDefault),
+            ("pointerNextDisplayDefault", GlobalShortcut.pointerNextDisplayDefault),
             ("quickLauncherDefault", GlobalShortcut.quickLauncherDefault),
             ("radialMenuDefault", GlobalShortcut.radialMenuDefault),
             ("scratchpadDefault", GlobalShortcut.scratchpadDefault),
@@ -446,7 +510,7 @@ enum LocalizationFeatureContractTests {
             ("windowLayoutTopLeftDefault", GlobalShortcut.windowLayoutTopLeftDefault),
             ("windowLayoutTopRightDefault", GlobalShortcut.windowLayoutTopRightDefault),
         ]
-        suite.expect(defaultShortcuts.count == 40, "every default shortcut is in the round trip")
+        suite.expect(defaultShortcuts.count == 42, "every default shortcut is in the round trip")
         var brokenShortcuts: [String] = []
         for (name, shortcut) in defaultShortcuts {
             guard let restored = GlobalShortcut(storageValue: shortcut.storageValue),

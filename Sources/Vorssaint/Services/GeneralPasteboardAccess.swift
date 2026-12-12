@@ -42,7 +42,10 @@ final class GeneralPasteboardAccess {
     /// the clipboard when a previously hung provider eventually returns.
     func copyString(_ value: String, completion: @escaping (Bool) -> Void = { _ in }) {
         async(timeout: 2, { isExpired in
-            ClipboardHistoryWrite.text(value).write(to: self.pasteboard(), isExpired: isExpired)?.succeeded
+            let board = self.pasteboard()
+            let copied = ClipboardHistoryWrite.text(value).write(to: board, isExpired: isExpired)?.succeeded
+            if copied == true { (board as? NSPasteboard)?.declareVorssaintSource() }
+            return copied
         }, then: { completion($0 == true) })
     }
 
@@ -74,7 +77,9 @@ final class GeneralPasteboardAccess {
             guard !isExpired() else { return false }
             _ = pasteboard.clearContents()
             guard !isExpired() else { return false }
-            return pasteboard.writeObjects(objects)
+            guard pasteboard.writeObjects(objects) else { return false }
+            (pasteboard as? NSPasteboard)?.declareVorssaintSource()
+            return true
         }
         return succeeded == true
     }

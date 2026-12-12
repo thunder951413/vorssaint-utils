@@ -48,15 +48,7 @@ enum ScreenshotPreviewActionTests {
         pump { preview.closed }
         suite.expect(preview.closed, "successful write closes the preview only after completion")
 
-        let automatic = Controller()
-        automatic.action = { _ in [.save] }
-        var completed = false
-        let task = Task { @MainActor in
-            completed = await automatic.runDefaultAction(.saveAndCopy)
-        }
-        pump { completed }
-        _ = task
-        suite.expect(completed && automatic.model.disabledActions == [.save] && !automatic.closed,
-                     "partial automatic save/copy success disables only the successful save")
+        suite.expect(Controller.disabledActions(for: [.save, .copy]) == [.save],
+                     "a saved screenshot may still be copied again")
     }
 }

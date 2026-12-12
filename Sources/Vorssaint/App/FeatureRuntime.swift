@@ -23,6 +23,14 @@ final class FeatureRuntime: ObservableObject {
     /// keys off, including the install-then-uninstall-again case.
     private var loadedThisSession = Set(AppFeature.allCases.filter(\.isAvailable))
 
+    /// What was installed when the app came up and has not been installed
+    /// again since. A feature installed later in the session, a reinstall
+    /// included, has not had its chance yet, so it is never offered for
+    /// uninstalling as unused until the next launch.
+    private var offerableThisSession = Set(AppFeature.allCases.filter(\.isAvailable))
+
+    private var relaunchRequested = false
+
     private init() {}
 
     /// True while something that loaded this session is now uninstalled, so
@@ -41,6 +49,16 @@ final class FeatureRuntime: ObservableObject {
     /// first: a reopen that arrives while the app is still here does nothing,
     /// and the restart ends as a plain quit.
     func relaunchApp() {
+        relaunchRequested = true
+        NSApp.terminate(nil)
+    }
+
+    /// Called by the termination delegate after pending Finder I/O and input
+    /// source restoration. Start the bounded helper only when ready to quit,
+    /// rather than spending its timeout waiting for a slow file operation.
+    func prepareRelaunchIfRequested() -> Bool {
+        guard relaunchRequested else { return true }
+        relaunchRequested = false
         let path = Bundle.main.bundlePath
         // Its own session: the reopen fires after we terminate, so the child
         // has to outlive the session it was started from. It gives up if we
@@ -59,8 +77,8 @@ final class FeatureRuntime: ObservableObject {
         // would close the app instead of restarting it.
         guard (try? DetachedProcess.spawn(
             "/bin/sh", ["-c", script, "vorssaint-relaunch", pid, path])) != nil
-        else { return }
-        NSApp.terminate(nil)
+        else { return false }
+        return true
     }
 
     func isAvailable(_ feature: AppFeature) -> Bool { feature.isAvailable }
@@ -91,17 +109,36 @@ final class FeatureRuntime: ObservableObject {
     }
 
     /// Flipping availability runs each feature's binding immediately, in the
-    /// order given: off tears every resource down on the spot, on restores
-    /// whatever enabled state the feature had (its own keys are never
-    /// touched). One row, the "all" buttons and the Dynamic Island leaving
+    /// order given: off tears every resource down on the spot, while a first
+    /// install turns on the feature's main control. Saved choices survive a
+    /// reinstall. One row, the "all" buttons and the Dynamic Island leaving
     /// with its extensions all pass through here, with one revision bump.
-    func setAvailable(_ features: [AppFeature], _ available: Bool) {
+    /// Install all leaves enable keys alone: it would otherwise switch on
+    /// intrusive features nobody picked, such as focus follows mouse.
+    func setAvailable(_ features: [AppFeature], _ available: Bool,
+                      enablingFirstInstalls: Bool = true) {
         var changed = false
-        for feature in features where mayFlip(feature, to: available) {
+        let firstIslandInstall = available && features.contains(.notch)
+            && mayFlip(.notch, to: true)
+            && !UserDefaults.standard.bool(forKey: DefaultsKey.notchInitialExtensionsInstalled)
+        let requested = firstIslandInstall
+            ? features + AppFeature.dynamicIslandInitialExtensions.filter { !features.contains($0) }
+            : features
+        let savedValues = savedPreferences()
+        for feature in requested where mayFlip(feature, to: available) {
+            if available && enablingFirstInstalls {
+                feature.enableOnFirstInstall(in: .standard, savedValues: savedValues)
+            }
             UserDefaults.standard.set(available, forKey: feature.availabilityKey)
-            if available { loadedThisSession.insert(feature) }
+            if available {
+                loadedThisSession.insert(feature)
+                offerableThisSession.remove(feature)
+            }
             Self.bindings[feature]?()
             changed = true
+        }
+        if firstIslandInstall && AppFeature.notch.isAvailable {
+            UserDefaults.standard.set(true, forKey: DefaultsKey.notchInitialExtensionsInstalled)
         }
         if changed { finishAvailabilityChange() }
     }
@@ -117,15 +154,23 @@ final class FeatureRuntime: ObservableObject {
     /// Replaces the installed set after the first-run picker. It uses the same
     /// availability layer as the hub, so unselected features disappear without
     /// losing any of their settings.
-    func replaceAvailable(with selected: Set<AppFeature>, enabling keys: [String] = []) {
+    func replaceAvailable(with selected: Set<AppFeature>, enabling keys: [String] = [],
+                          preservingEnableSettingsFor bulkAddedFeatures: Set<AppFeature> = []) {
         for key in keys {
             UserDefaults.standard.set(true, forKey: key)
         }
+        let savedValues = savedPreferences()
         for feature in AppFeature.allCases
         where mayFlip(feature, to: selected.contains(feature)) {
             let joins = selected.contains(feature)
+            if joins && !bulkAddedFeatures.contains(feature) {
+                feature.enableOnFirstInstall(in: .standard, savedValues: savedValues)
+            }
             UserDefaults.standard.set(joins, forKey: feature.availabilityKey)
-            if joins { loadedThisSession.insert(feature) }
+            if joins {
+                loadedThisSession.insert(feature)
+                offerableThisSession.remove(feature)
+            }
             Self.bindings[feature]?()
         }
         // Features that stayed installed still need a sync: their enable
@@ -136,12 +181,45 @@ final class FeatureRuntime: ObservableObject {
         for feature in selected where feature.isAvailable {
             Self.bindings[feature]?()
         }
+        if selected.contains(.notch) && AppFeature.notch.isAvailable {
+            UserDefaults.standard.set(true, forKey: DefaultsKey.notchInitialExtensionsInstalled)
+        }
         finishAvailabilityChange()
+    }
+
+    /// Installed switches that were never once turned on, for the Features
+    /// page to offer as one batch, minus the ones the person chose to keep.
+    func neverSwitchedOnFeatures() -> [AppFeature] {
+        let saved = savedPreferences()
+        let kept = Self.keptFeatures()
+        return AppFeature.neverSwitchedOn(isAvailable: \.isAvailable,
+                                          boolFor: UserDefaults.standard.bool(forKey:),
+                                          isSaved: { saved[$0] != nil })
+            .filter { offerableThisSession.contains($0) && !kept.contains($0) }
+    }
+
+    /// Stops offering these features as unused. A later one that turns out
+    /// never used is still offered, on its own merits.
+    func keep(_ features: [AppFeature]) {
+        let kept = Self.keptFeatures().union(features)
+        UserDefaults.standard.set(kept.map(\.rawValue).sorted().joined(separator: ","),
+                                  forKey: DefaultsKey.featureHubKeptFeatures)
+    }
+
+    private static func keptFeatures() -> Set<AppFeature> {
+        Set((UserDefaults.standard.string(forKey: DefaultsKey.featureHubKeptFeatures) ?? "")
+            .split(separator: ",")
+            .compactMap { AppFeature(rawValue: String($0)) })
     }
 
     /// Bulk install or uninstall for the hub's "all" buttons.
     func setAllAvailable(_ available: Bool) {
-        setAvailable(AppFeature.allCases, available)
+        setAvailable(AppFeature.allCases, available, enablingFirstInstalls: false)
+    }
+
+    private func savedPreferences() -> [String: Any] {
+        guard let domain = Bundle.main.bundleIdentifier else { return [:] }
+        return UserDefaults.standard.persistentDomain(forName: domain) ?? [:]
     }
 
     /// Launch path: replaces the old unconditional sync block. Only available
@@ -161,10 +239,12 @@ final class FeatureRuntime: ObservableObject {
     }
 
     /// One bump for Settings, and the Command Bar drops rows of features that
-    /// just left the hub so a pin cannot linger as a bare id.
+    /// just left the hub so a pin cannot linger as a bare id. A Command Bar
+    /// that is not installed has already dropped all of them in its own sync,
+    /// so it is not asked and its service is never built just to be told.
     private func finishAvailabilityChange() {
         revision += 1
-        CommandBarService.shared.noteHubChange()
+        if AppFeature.commandBar.isAvailable { CommandBarService.shared.noteHubChange() }
         if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
     }
 
@@ -182,13 +262,18 @@ final class FeatureRuntime: ObservableObject {
         .windowLayout: {
             WindowUseTracker.shared.syncWithFeatures()
             WindowLayoutService.shared.syncWithPreferences()
+            PointerDisplayService.shared.syncWithPreferences()
         },
         .autoQuit: { AutoQuitService.shared.syncWithPreferences() },
         .appHotkeys: { AppHotkeysService.shared.syncWithPreferences() },
+        .spacesOrder: { SpacesOrderHold.shared.syncWithPreferences() },
         .scrollInverter: { ScrollInverter.shared.syncWithPreferences() },
         .scrollHorizontal: { ScrollInverter.shared.syncWithPreferences() },
+        .scrollZoom: { ScrollInverter.shared.syncWithPreferences() },
         .focusFollowsMouse: { FocusFollowsMouseService.shared.syncWithPreferences() },
         .smoothScroll: { SmoothScrollService.shared.syncWithPreferences() },
+        .linearScroll: { ScrollInverter.shared.syncWithPreferences() },
+        .scrollSpeed: { ScrollInverter.shared.syncWithPreferences() },
         .mouseAcceleration: { MouseAccelerationService.shared.syncWithPreferences() },
         .mouseNavigation: { MouseNavigationService.shared.syncWithPreferences() },
         .mouseButtonShortcuts: { MouseButtonShortcutService.shared.syncWithPreferences() },
@@ -217,6 +302,7 @@ final class FeatureRuntime: ObservableObject {
         .pastePlain: { PastePlainService.shared.syncWithPreferences() },
         .finderCutPaste: { FinderCutPaste.shared.syncWithPreferences() },
         .finderRename: { FinderRenameService.shared.syncWithPreferences() },
+        .finderNewFile: { FinderNewFileService.syncWithPreferences() },
         .shelf: {
             ShelfService.shared.syncWithPreferences()
             NotchFileToolsService.shared.syncWithPreferences()
@@ -228,8 +314,21 @@ final class FeatureRuntime: ObservableObject {
             AppVolumeMixer.shared.syncWithPreferences()
             AudioInputDeviceManager.shared.syncWithPreferences()
         },
-        .soundOutputSwitcher: { SoundOutputSwitcher.shared.syncWithPreferences() },
+        .soundOutputSwitcher: {
+            AppVolumeMixer.shared.syncWithPreferences()
+            SoundOutputSwitcher.shared.syncWithPreferences()
+        },
+        .audioPriority: {
+            // Priority owns no sibling CoreAudio listener stack. Keep the
+            // shared system-device observers alive even when Volume mixer is
+            // not installed, then start/stop the policy that consumes them.
+            AppVolumeMixer.shared.syncWithPreferences()
+            AudioInputDeviceManager.shared.syncWithPreferences()
+            AudioPriorityService.shared.syncWithPreferences()
+        },
         .micMute: { MicMuteService.shared.syncWithPreferences() },
+        .quickToggles: { QuickTogglesService.shared.syncWithPreferences() },
+        .quitApps: { QuickTogglesService.shared.syncWithPreferences() },
         .musicBlock: { MusicLaunchBlocker.shared.syncWithPreferences() },
         .keepAwake: {
             KeepAwakeManager.shared.syncWithFeatures()
@@ -258,6 +357,7 @@ final class FeatureRuntime: ObservableObject {
             RecentCaptureService.shared.syncWithPreferences()
         },
         .cameraPreview: { CameraPreviewService.shared.syncWithPreferences() },
+        .wallpaper: { WallpaperService.shared.syncWithPreferences() },
         .radialMenu: { RadialMenuService.shared.syncWithPreferences() },
         .notch: { NotchService.shared.syncWithPreferences() },
         .notchGestures: {
@@ -288,6 +388,18 @@ final class FeatureRuntime: ObservableObject {
             if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
             else { NotchCalendarService.shared.stop() }
         },
+        .notchAgents: {
+            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
+            else { AgentUsageService.shared.stop() }
+        },
+        .notchWatch: {
+            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
+            else { NotchWatchService.shared.stop() }
+        },
+        // Leaving folds the wings it rests in, and coming back greets.
+        .notchMascot: {
+            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
+        },
         .scratchpad: { ScratchpadService.shared.syncWithPreferences() },
         .dispatchHub: { DispatchHubService.shared.syncWithPreferences() },
         .commandBar: { CommandBarService.shared.syncWithPreferences() },
@@ -302,6 +414,7 @@ final class FeatureRuntime: ObservableObject {
             }
         },
         .appUpdates: { AppUpdatesService.shared.syncWithPreferences() },
+        .uninstaller: { TrashAppWatcher.shared.syncWithPreferences() },
         .monitorCPU: { FeatureRuntime.syncMonitor() },
         .monitorGPU: { FeatureRuntime.syncMonitor() },
         .monitorMemory: { FeatureRuntime.syncMonitor() },
@@ -314,7 +427,8 @@ final class FeatureRuntime: ObservableObject {
             let needsRecovery = defaults.bool(forKey: DefaultsKey.fanControlRecoveryNeeded)
             let curveArmed = defaults.bool(forKey: DefaultsKey.fanControlCurveArmed)
             let hasRegisteredHelper = !(defaults.string(forKey: DefaultsKey.fanControlHelperVersion) ?? "").isEmpty
-            if needsRecovery || curveArmed || (!AppFeature.fanControl.isAvailable && hasRegisteredHelper) {
+            if needsRecovery || curveArmed || defaults.bool(forKey: DefaultsKey.fanControlUnregisterPending)
+                || (!AppFeature.fanControl.isAvailable && hasRegisteredHelper) {
                 FanControlService.shared.syncWithPreferences()
             }
         },

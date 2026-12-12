@@ -255,13 +255,17 @@ final class FinderCutPaste: ObservableObject {
 
     /// Runs on the tap thread. Every key except plain Command-X/C/V returns
     /// after reading only the event itself; the rare candidate is handed to
-    /// the main thread where the service's UI and pasteboard state live.
+    /// the main thread where the service's UI and pasteboard state live, and
+    /// waits for it only as long as `MainThreadGate` allows.
     private func route(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            // removeTap() switches the tap off itself, and that is reported
+            // here like a disable by the system. A stop under way has nothing
+            // to recover: syncing would start the tap again under a suspend().
             let currentTap = tapLifecycleLock.withLock { shouldStopTapThread ? nil : tap }
             if SessionActivity.shared.isActive, AXIsProcessTrusted(), let currentTap {
                 CGEvent.tapEnable(tap: currentTap, enable: true)
-            } else {
+            } else if currentTap != nil {
                 DispatchQueue.main.async { [weak self] in self?.syncWithPreferences() }
             }
             return Unmanaged.passUnretained(event)
@@ -277,10 +281,11 @@ final class FinderCutPaste: ObservableObject {
               keyCode == Key.x || keyCode == Key.c || keyCode == Key.v
         else { return Unmanaged.passUnretained(event) }
 
-        var verdict: Unmanaged<CGEvent>?
-        DispatchQueue.main.sync {
-            verdict = self.handle(event: event)
-        }
+        // The main thread gets a limited time to decide. A keystroke it does
+        // not answer for goes on to its app as typed, instead of holding the
+        // keyboard of every app until the main thread is free.
+        let outcome = MainThreadGate.mainQueue.run { self.handle(event: event) }
+        guard case .completed(let verdict) = outcome else { return Unmanaged.passUnretained(event) }
         return verdict
     }
 
@@ -791,9 +796,9 @@ final class FinderCutPaste: ObservableObject {
 
     private func ensurePanel() -> NSPanel {
         if let panel { return panel }
-        let panel = NSPanel(contentRect: .zero,
-                            styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
+        let panel = OverlayPanel(contentRect: .zero,
+                                 styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -859,14 +864,19 @@ enum FinderBridge {
         return (result.ok, result.errorNumber == -128)
     }
 
-    static func insertionLocationPath() -> String? {
-        guard AppleScriptRunner.consentToAutomate(bundleID: finderBundleID) else { return nil }
+    static func insertionLocationPath(requestPermission: Bool = true) -> String? {
+        let allowed = requestPermission
+            ? AppleScriptRunner.consentToAutomate(bundleID: finderBundleID)
+            : Permissions.automationStatus(for: .finder) == .granted
+        guard allowed else { return nil }
         let script = """
         tell application "Finder"
             return POSIX path of (insertion location as alias)
         end tell
         """
-        let result = AppleScriptRunner.run(script)
+        // A folder suggestion is optional and must not hold the chooser up
+        // for AppleScript's default two-minute timeout when Finder is busy.
+        let result = AppleScriptRunner.run(requestPermission ? script : "with timeout of 1 second\n\(script)\nend timeout")
         guard result.ok else { return nil }
         let path = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
         return path.isEmpty ? nil : path

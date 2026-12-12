@@ -42,6 +42,29 @@ enum CleanerPolicy {
     /// to delete. Every find waits unchecked for the user's eye.
     static let precheckDeviceBackups = false
 
+    /// Forgotten screenshots sit in the user's own folders, so they are
+    /// only ever offered, never pre checked: the size is the useful part.
+    static let precheckScreenshots = false
+
+    /// Rows an open group of results draws at first, and how many more each
+    /// request adds. Small enough that opening a group of thousands stays
+    /// instant, large enough to cover what anyone reviews by eye.
+    static let resultRowPage = 100
+
+    static func resultRowLimit(extraPages: Int) -> Int {
+        let pages = max(0, min(extraPages, Int.max / resultRowPage - 1))
+        return resultRowPage * (pages + 1)
+    }
+
+    /// How long a screenshot must go untouched to count as forgotten. Zero
+    /// turns the search off.
+    static let screenshotAgeChoices = [7, 14, 30, 60, 90]
+    static let defaultScreenshotAgeDays = 30
+
+    static func sanitizedScreenshotAgeDays(_ raw: Int) -> Int {
+        raw <= 0 ? 0 : min(raw, 3650)
+    }
+
     /// Cache folders that never appear in the list at all: this app's own
     /// data and entries known to break things when removed (audio output
     /// loss, blank Settings panels, service sign outs, plugin licensing),
@@ -66,12 +89,16 @@ enum CleanerPolicy {
         "ms-playwright",
     ]
 
-    static func isExcludedCacheEntry(_ name: String) -> Bool {
+    static func isExcludedCacheEntry(_ name: String, audioPluginIDs: Set<String> = []) -> Bool {
         let lowered = name.lowercased()
         // A localization name is not evidence of disposable data. Keep the
         // leftover exclusion when the same entry is visited as caches or logs.
         if lowered.hasSuffix(".localized") { return true }
-        return hiddenCachePrefixes.contains { lowered.hasPrefix($0.lowercased()) }
+        if hiddenCachePrefixes.contains(where: { lowered.hasPrefix($0.lowercased()) }) { return true }
+        // A plugin can keep its activation in a cache named for its bundle.
+        // Other apps from the same vendor still have ordinary caches.
+        return !audioPluginIDs.isEmpty && CleanerSupport.looksLikeBundleID(name)
+            && CleanerSupport.isOwned(candidate: name, byInstalled: audioPluginIDs)
     }
 
     /// Plain named cache folders known to be pure downloads or build junk;
@@ -88,8 +115,8 @@ enum CleanerPolicy {
     /// the willing and pre checked for nobody. Third party caches start
     /// checked unless they hold content worth keeping, and plain named
     /// folders only when they are known download or build caches.
-    static func precheckCacheEntry(_ name: String) -> Bool {
-        guard !isExcludedCacheEntry(name) else { return false }
+    static func precheckCacheEntry(_ name: String, audioPluginIDs: Set<String> = []) -> Bool {
+        guard !isExcludedCacheEntry(name, audioPluginIDs: audioPluginIDs) else { return false }
         let lowered = name.lowercased()
         if sensitiveCachePrefixes.contains(where: { lowered.hasPrefix($0.lowercased()) }) { return false }
         if CleanerSupport.looksLikeBundleID(name) {

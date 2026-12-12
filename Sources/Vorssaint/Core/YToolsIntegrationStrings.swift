@@ -63,7 +63,7 @@ struct YToolsIntegrationStrings {
 
     static func localized(_ language: AppLanguage) -> YToolsIntegrationStrings {
         switch language {
-        case .enUS: return .enUS
+        case .enUS, .sk, .uk: return .enUS
         case .ptBR: return .ptBR
         case .tr: return .tr
         case .ru: return .ru

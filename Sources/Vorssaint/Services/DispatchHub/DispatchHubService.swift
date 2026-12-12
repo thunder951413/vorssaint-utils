@@ -128,7 +128,7 @@ final class DispatchHubService: NSObject, ObservableObject, NSWindowDelegate {
 
     func dispatchClipboardNow() {
         guard AppFeature.dispatchHub.isAvailable else { return }
-        Task { @MainActor in store.dispatchClipboardSilently() }
+        Task { @MainActor in await store.dispatchClipboardSilently() }
     }
 
     // MARK: - Panel Construction

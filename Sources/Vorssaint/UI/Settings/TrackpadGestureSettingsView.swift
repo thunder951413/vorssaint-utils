@@ -53,10 +53,10 @@ struct TrackpadGestureSettingsSection: View {
     }
 
     var body: some View {
-        SettingsCard(title: YToolsStrings.gestureCardTitle) {
+        SettingsCard(title: YToolsIntegrationStrings.localized(l10n.language).gestureCardTitle) {
             SettingsRow(
                 symbol: "hand.draw",
-                title: YToolsStrings.gestureEnableTitle,
+                title: YToolsIntegrationStrings.localized(l10n.language).gestureEnableTitle,
                 caption: YToolsStrings.gestureEnableCaption
             ) {
                 HStack(spacing: 8) {
@@ -74,7 +74,7 @@ struct TrackpadGestureSettingsSection: View {
 
             SettingsRow(
                 symbol: "keyboard",
-                title: YToolsStrings.chordRemapEnableTitle,
+                title: YToolsIntegrationStrings.localized(l10n.language).chordRemapEnableTitle,
                 caption: YToolsStrings.chordRemapEnableCaption
             ) {
                 HStack(spacing: 8) {

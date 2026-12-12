@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -21,6 +22,20 @@ enum NotchTimerRulerScale {
 
     static func offset(of minute: Int, selected: Int) -> Double {
         (Double(minute) - Double(selected)) * spacing
+    }
+
+    /// Keep the ruler filled near either end instead of centering a short
+    /// duration over an empty half. The inset fits the hour labels as well.
+    static func selectionX(selected: Int, width: Double) -> Double {
+        guard width.isFinite, width > 0 else { return 0 }
+        let inset = min(24, width / 2)
+        let selected = min(180, max(1, selected))
+        let leading = Double(selected - 1) * spacing
+        let trailing = Double(180 - selected) * spacing
+        if leading + trailing <= width - 2 * inset {
+            return (width - leading - trailing) / 2 + leading
+        }
+        return min(inset + leading, max(width / 2, width - inset - trailing))
     }
 
     static func label(for minute: Int) -> String {
@@ -117,7 +132,7 @@ struct NotchTimerSession: Equatable {
         switch mode {
         case .timer:
             phase = .timer
-            duration = Double(min(180, max(1, minutes))) * 60
+            duration = Double(NotchTimerSupport.timerMinutes(minutes)) * 60
             anchor = now + duration
         case .pomodoro:
             phase = .focus
@@ -171,6 +186,14 @@ struct NotchTimerSession: Equatable {
 }
 
 enum NotchTimerSupport {
+    /// Hiding the countdown never disables the session or its completion
+    /// alerts, and a finished timer shows in the closed island until it is
+    /// dismissed. The expanded timer page remains available.
+    static func showsActivity(_ session: NotchTimerSession, in defaults: UserDefaults = .standard) -> Bool {
+        session.hasSession && isEnabled(in: defaults)
+            && (session.completed || !defaults.bool(forKey: DefaultsKey.notchHideTimerCountdown))
+    }
+
     static func isSoundEnabled(in defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: DefaultsKey.notchTimerSoundEnabled) as? Bool ?? true
     }
@@ -182,26 +205,51 @@ enum NotchTimerSupport {
     }
 
     /// The modes read as three words in a row, the current one underlined,
-    /// each as wide as its text, so the three fit the narrowest island in
-    /// every language where equal segments would not.
+    /// each as wide as its text, where a full top row leaves them room;
+    /// beside a camera they are a menu named by the current one, its chevron
+    /// `menuSpacing` from the name. The test measures both in every language.
     enum ModePicker {
         static let height: CGFloat = 24
         static let spacing: CGFloat = 14
         static let labelSize: CGFloat = 12
         static let labelPadding: CGFloat = 4
+        static let menuSpacing: CGFloat = 3
+        /// macOS 15 draws Japanese kana about 4% wider than macOS 26, so the
+        /// stopwatch's name needs about 0.74 of its size beside the widest
+        /// camera there.
+        static let menuMinimumScale: CGFloat = 0.7
+
+        /// Whether the menu beside the camera can name the current mode in
+        /// `room`: every mode's name, so choosing another never changes how
+        /// the menu reads, at the minimum scale with macOS 15's wider kana.
+        /// Where the sections button leaves less, the menu shows the mode's
+        /// glyph instead of cutting its name.
+        static func menuNamesFit(_ names: [String], in room: CGFloat) -> Bool {
+            let font = NSFont.systemFont(ofSize: labelSize, weight: .medium)
+            let widest = names.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+            let chevron = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold))?.size.width ?? 8
+            return widest * menuMinimumScale * 1.05 + menuSpacing + chevron + labelPadding * 2 <= room
+        }
+
+        /// The glyph a menu with no room for the name shows: the closed
+        /// island's own, a countdown's timer or the stopwatch.
+        static func symbol(for mode: NotchTimerMode) -> String { mode == .stopwatch ? "stopwatch" : "timer" }
     }
 
-    /// The start capsule beside the mode row; the test measures both against the
-    /// width the wide layout starts at, in every language.
+    /// The start capsule in the top row; the test measures it against a side
+    /// beside the camera, with the pin, in every language.
     enum StartButton {
-        static let labelSize: CGFloat = 14
-        static let padding: CGFloat = 18
+        static let labelSize: CGFloat = 12
+        static let padding: CGFloat = 10
     }
 
     static let timerLimit: TimeInterval = 180 * 60
     /// A stopwatch keeps counting; its clock saturates at the widest reading
     /// the surface fits, two hour digits.
     static let stopwatchLimit: TimeInterval = 100 * 3600 - 1
+
+    static func timerMinutes(_ value: Int) -> Int { min(180, max(1, value)) }
 
     static func savedMode(in defaults: UserDefaults = .standard) -> NotchTimerMode {
         NotchTimerMode(rawValue: defaults.string(forKey: DefaultsKey.notchTimerMode) ?? "") ?? .timer
@@ -251,6 +299,15 @@ enum NotchTimerSupport {
         session.countsUp ? stopwatchText(session.reading(at: now)) : clockText(session.reading(at: now))
     }
 
+    /// What a clock's digits roll on. The closed island can show a clock for
+    /// hours, and rolling every second kept it animating a third of the time,
+    /// at about ten times the energy of a clock that changes in place. There
+    /// the seconds change in place and the rest rolls: "12:04" rolls as "12".
+    static func rollingValue(_ value: String, everySecond: Bool) -> String {
+        guard !everySecond, let colon = value.lastIndex(of: ":") else { return value }
+        return String(value[..<colon])
+    }
+
     static func compactText(for session: NotchTimerSession, at now: TimeInterval, locale: Locale) -> String {
         let reading = session.reading(at: now)
         if session.countsUp { return compactStopwatchText(reading) }
@@ -283,5 +340,20 @@ enum NotchTimerSupport {
         return Duration.seconds(seconds).formatted(.units(
             allowed: units, width: .narrow,
             fractionalPart: .hide(rounded: .down)).locale(locale))
+    }
+
+    // MARK: Strip
+
+    /// A wing is never narrower than the music strip's; the longest readings
+    /// keep the width the strip always had.
+    static let stripWingRange: ClosedRange<CGFloat> = 44...64
+    /// Air between the camera and what sits beside it.
+    static let stripCameraGap: CGFloat = 6
+
+    static func stripTextSize(height: CGFloat) -> CGFloat { min(16, height - 6) }
+    /// The mark takes the strip's height less an even gap above and below.
+    static func stripIconSize(height: CGFloat) -> CGFloat { min(20, height - NotchLayout.compactEdgeGap * 2) }
+    static func stripAgentMarkSize(height: CGFloat, working: Int) -> CGFloat {
+        min(working > 1 ? 11 : 14, max(8, height - NotchLayout.compactEdgeGap * 2 - 4))
     }
 }

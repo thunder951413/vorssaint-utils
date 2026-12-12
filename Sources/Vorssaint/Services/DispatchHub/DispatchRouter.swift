@@ -61,15 +61,17 @@ enum DispatchRouter {
     static func parseURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let direct = URL(string: trimmed), isSupportedScheme(direct) {
+        if !trimmed.contains(where: { $0.isWhitespace }), let direct = URL(string: trimmed), isSupportedScheme(direct) {
             return direct
         }
         return extractFirstURL(from: trimmed)
     }
 
+    private static let urlExpression = try? NSRegularExpression(
+        pattern: #"(?:https?|msteams)://[^\s<>\"'\]\)]+"#, options: [.caseInsensitive])
+
     static func extractFirstURL(from text: String) -> URL? {
-        let pattern = #"(?:https?|msteams)://[^\s<>\"'\]\)]+"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let regex = urlExpression else {
             return nil
         }
         let range = NSRange(text.startIndex ..< text.endIndex, in: text)

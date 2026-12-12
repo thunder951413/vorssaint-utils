@@ -34,6 +34,32 @@ struct ClipboardHistoryAccessTests {
         suite.expect(!capture.needsBaseline, "normal captures follow the accepted baseline")
         capture.finish()
 
+        // The change count restarts near zero when pboard restarts; history
+        // must follow the new server instead of waiting for it to catch up.
+        let accepted = ClipboardHistoryChangeCount.accepted
+        suite.expect(accepted(101, 100, 100) == 101, "a new copy is recorded")
+        suite.expect(accepted(100, 100, 100) == nil, "an unchanged count is not a copy")
+        suite.expect(accepted(2, 178, 178) == 2,
+               "a count below the last known one after a pasteboard server restart is a copy")
+        suite.expect(accepted(3, 2, 2) == 3, "copies after the restart keep recording")
+        suite.expect(accepted(0, 178, 178) == 0,
+               "a fresh server that has not counted anything yet is adopted")
+        suite.expect(accepted(101, 100, 102) == nil,
+               "a read that a history write overtook while in flight stays ignored")
+        suite.expect(accepted(103, 100, 102) == 103,
+               "a copy after that write is still recorded")
+
+        // A return after an explicitly temporary write has a bounded window.
+        let restore = ClipboardHistoryPasteRestore.self
+        let copied = Date(timeIntervalSinceReferenceDate: 1000)
+        suite.expect(restore.isWithinWindow(capturedAt: copied, now: copied.addingTimeInterval(1.5)),
+               "the clipboard returning soon after a marked temporary write is restored silently")
+        suite.expect(!restore.isWithinWindow(capturedAt: copied,
+                                             now: copied.addingTimeInterval(restore.window + 1)),
+               "copying the old thing again later is a copy of its own")
+        suite.expect(!restore.isWithinWindow(capturedAt: copied, now: copied.addingTimeInterval(-1)),
+               "a clock set back does not qualify as a temporary restore")
+
         let clock = TestClock()
         let deadlines = ManualDeadlineScheduler(clock: clock)
         let lane = GeneralPasteboardAccess(
@@ -136,28 +162,28 @@ struct ClipboardHistoryAccessTests {
                                               now: copyClock.read,
                                               scheduleDeadline: copyDeadlines.schedule,
                                               pasteboard: { clipboard })
-        var copied: Bool?
-        copies.copyString("copied") { copied = $0 }
-        pump { copied != nil }
-        suite.expect(copied == true && clipboard.strings == ["copied"],
+        var copyResult: Bool?
+        copies.copyString("copied") { copyResult = $0 }
+        pump { copyResult != nil }
+        suite.expect(copyResult == true && clipboard.strings == ["copied"],
                      "copy helper reports the actual serialized write")
         clipboard.rejectedOperations = ["string"]
-        copied = nil
-        copies.copyString("failed") { copied = $0 }
-        pump { copied != nil }
-        suite.expect(copied == false, "copy helper never reports success for a rejected write")
+        copyResult = nil
+        copies.copyString("failed") { copyResult = $0 }
+        pump { copyResult != nil }
+        suite.expect(copyResult == false, "copy helper never reports success for a rejected write")
 
         let blocker = DispatchSemaphore(value: 0)
         let blocked = DispatchSemaphore(value: 0)
         copies.async { blocked.signal(); _ = blocker.wait(timeout: .now() + 2) }
         suite.expect(blocked.wait(timeout: .now() + 1) == .success, "copy lane can be held behind a provider")
-        copied = nil
+        copyResult = nil
         let previousOperations = clipboard.operations
-        copies.copyString("expired") { copied = $0 }
+        copies.copyString("expired") { copyResult = $0 }
         copyClock.advance(by: 3)
         blocker.signal()
-        pump { copied != nil }
-        suite.expect(copied == false && clipboard.operations == previousOperations,
+        pump { copyResult != nil }
+        suite.expect(copyResult == false && clipboard.operations == previousOperations,
                      "queued copy expires without clearing newer clipboard contents")
 
         let taskBlocker = DispatchSemaphore(value: 0)

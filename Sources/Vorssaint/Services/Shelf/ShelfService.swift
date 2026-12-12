@@ -59,16 +59,18 @@ final class ShelfService: ObservableObject {
         /// Needed because replaceItem swaps in a same-id item with a
         /// healed URL/title after a moved or renamed file's bookmark
         /// resolves - an id-only comparison would call that unchanged.
-        func hasSameContent(as other: Item) -> Bool {
+        func hasSameContent(as other: Item, ignoringThumbnails: Bool = false) -> Bool {
             guard id == other.id, title == other.title, isImage == other.isImage,
-                  hasContentThumbnail == other.hasContentThumbnail,
-                  icon === other.icon else { return false }
+                  ignoringThumbnails || (hasContentThumbnail == other.hasContentThumbnail && icon === other.icon)
+            else { return false }
             switch (payload, other.payload) {
             case let (.file(lhs), .file(rhs)): return lhs == rhs
             case let (.text(lhs), .text(rhs)): return lhs == rhs
             case let (.link(lhs), .link(rhs)): return lhs == rhs
             case let (.batch(lhs), .batch(rhs)):
-                return lhs.count == rhs.count && zip(lhs, rhs).allSatisfy { $0.hasSameContent(as: $1) }
+                return lhs.count == rhs.count && zip(lhs, rhs).allSatisfy {
+                    $0.hasSameContent(as: $1, ignoringThumbnails: ignoringThumbnails)
+                }
             default: return false
             }
         }
@@ -131,6 +133,12 @@ final class ShelfService: ObservableObject {
     /// Last tile explicitly touched, used as the start of a Shift-click range.
     private var selectionAnchor: UUID?
     @Published private(set) var expandedBatches: Set<UUID> = []
+    /// Items the user pinned: they stay after a drag-out and a Clear all, so
+    /// files reused across sessions do not have to be shelved again. Saved
+    /// with the items; a pinned pile protects everything inside it.
+    @Published private(set) var pinnedIDs: Set<UUID> = [] {
+        didSet { schedulePersist() }
+    }
     /// The item most recently put on the shelf, so the tiles can scroll it
     /// into view. Not persisted: it means "just now", and a relaunch has no
     /// just now.
@@ -161,8 +169,11 @@ final class ShelfService: ObservableObject {
     private var lastSummon: TimeInterval = 0
     /// Screen frame of the app's menu bar icon, set by the AppDelegate. The
     /// docked shelf hangs right under it, so this service can anchor there
-    /// without reaching into the app layer.
-    var statusItemFrameProvider: (() -> NSRect?)?
+    /// without reaching into the app layer. It lives on the type, not the
+    /// instance: launch registers the anchor whether or not the shelf is
+    /// installed, and assigning it must not bring this service — its saved
+    /// items and their restore — to life for someone who has no shelf.
+    static var statusItemFrameProvider: (() -> NSRect?)?
     /// The shelf docked under the menu bar icon (the "keep it in the menu bar"
     /// option). It stays put while the shelf has items and only shrinks to a
     /// pill or grows back to the full card in place, never a second window and
@@ -170,11 +181,17 @@ final class ShelfService: ObservableObject {
     private var dockedPanel: NSPanel?
     /// Collapsed means the small pill; expanded means the full card. A drag in
     /// flight forces it open so there is a real target to drop onto.
-    @Published private(set) var dockedCollapsed = true
+    @Published private(set) var dockedCollapsed = true {
+        didSet {
+            if dockedCollapsed && !oldValue { (dockedPanel as? KeyableShelfPanel)?.retireFileActions() }
+        }
+    }
     @Published private(set) var dockedDragActive = false
     /// During a drag the card only opens once the pointer comes near; far away
     /// it stays a pill, so a drag across the screen never throws a big box open.
     @Published private(set) var dockedProximate = false
+    /// Mirrors `ShelfDockPlacement.current()` so the pill redraws as the badge.
+    @Published private(set) var dockedPlacement = ShelfDockPlacement.menuBar
     /// A brief green tick after a drop lands, shown on the pill.
     @Published private(set) var dockedJustCaught = false
     private var dockedFlashWork: DispatchWorkItem?
@@ -196,23 +213,28 @@ final class ShelfService: ObservableObject {
     private var pointerInsidePanel = false
     @Published private(set) var dropTargeted = false
     @Published private(set) var hotkeyRegistrationFailed = false
+    private var shortcutSelectionRequests = ShelfShortcutSelectionRequests()
     private var interactionDepth = 0
     /// Drag-pasteboard change count captured when the current gesture started.
-    /// Finder bumps the count after this point; Dock stacks can publish the
-    /// drag contents first. The drag pasteboard retains the previous drag's
-    /// items indefinitely, so only a bump during the current gesture may read
-    /// as content being dragged.
+    /// Finder bumps the count after this point. The drag pasteboard retains
+    /// the previous drag's items indefinitely, so only a bump during the
+    /// current gesture may read as content being dragged.
     private var dragBaselineChangeCount = 0
+    /// Drag-pasteboard change count when the previous gesture ended, which is
+    /// where a gesture in the Dock counts from: a Dock stack can publish its
+    /// drag before the mouse-down reaches the monitor.
+    private var dragRestingChangeCount = 0
     /// Whether the current gesture's start was observed. macOS 27 moves
     /// windows in the window server, and the title-bar mouse-down (sometimes
     /// the mouse-up too) never reaches global monitors while the dragged
     /// events still do. A gesture with an unseen start re-baselines on its
     /// first dragged event, so a stale baseline cannot misread a window move
     /// as a content drag (issue #240).
-    private var sawGestureStart = false
+    private var dragGesture = ShelfDragGesture.idle
     private var dragBeganInDock = false
     private var dragSourceBundleIdentifier: String?
     private var activeInternalDragIDs: [UUID] = []
+    private var internalDragHoldsPackageContent = false
     private weak var internalDragWindow: NSWindow?
     private var internalDragWasMerged = false
     /// The edge (and screen) a drag is currently dwelling near, before it has
@@ -252,6 +274,19 @@ final class ShelfService: ObservableObject {
     /// work), serialized so blobs land in mutation order.
     private static let persistQueue = DispatchQueue(label: "com.vorssaint.utils.shelf-persist",
                                                     qos: .utility)
+
+    // File providers may block for seconds. Keep all drag metadata reads off
+    // the main thread and bound the number of outstanding reads on slow volumes.
+    /// The single queue every shelf file check runs on: drag preparation and
+    /// the Open/Reveal/Share actions share it, off the main thread.
+    private static let fileResolutionQueue = DispatchQueue(label: "com.vorssaint.utils.shelf-file-resolution",
+                                                           qos: .userInitiated)
+
+    /// The Open With rows of a tile menu ask Launch Services about every file
+    /// and read each application's name from disk; that work runs here, off
+    /// the main thread, before the menu is built.
+    private static let menuPreparationQueue = DispatchQueue(label: "com.vorssaint.utils.shelf-menu-preparation",
+                                                            qos: .userInitiated)
 
     private var persistScheduled = false
     /// Gates persistence until the restore has landed, so an early mutation
@@ -322,6 +357,7 @@ final class ShelfService: ObservableObject {
             syncHotkey()
             syncDragMonitor()
         } else {
+            shortcutSelectionRequests.invalidate()
             cancelPendingPromiseDeliveries()
             unregisterHotkey()
             stopDragMonitor()
@@ -354,13 +390,14 @@ final class ShelfService: ObservableObject {
         if automaticExclusions != sanitized { automaticExclusions = sanitized }
     }
 
-    /// Re-reads the sub-preferences that need the global drag monitor (shake to
-    /// open and the docked shelf); the monitor lives only while the shelf is on
-    /// and at least one of them wants it.
+    /// Re-reads the sub-preferences that need the global drag monitor (shake or
+    /// Shift to open and the docked shelf); the monitor lives only while the
+    /// shelf is on and at least one of them wants it.
     func syncDragMonitor() {
         let defaults = UserDefaults.standard
         let wanted = defaults.bool(forKey: DefaultsKey.shelfEnabled)
             && (defaults.bool(forKey: DefaultsKey.shelfShakeToOpen)
+                || defaults.bool(forKey: DefaultsKey.shelfShiftToOpen)
                 || defaults.bool(forKey: DefaultsKey.shelfDropZoneEnabled)
                 || defaults.bool(forKey: DefaultsKey.shelfEdgeDragEnabled)
                 || NotchSupport.revealsShelfDrag())
@@ -398,7 +435,7 @@ final class ShelfService: ObservableObject {
                 guard id.signature == 0x5655_5348, id.id == 2
                 else { return OSStatus(eventNotHandledErr) }
                 let service = Unmanaged<ShelfService>.fromOpaque(userData).takeUnretainedValue()
-                DispatchQueue.main.async { service.toggle() }
+                DispatchQueue.main.async { service.handleShortcut() }
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
         }
@@ -449,7 +486,7 @@ final class ShelfService: ObservableObject {
                 self.endDockedDrag()
                 self.endEdgePeekDrag()
             default:
-                if !self.sawGestureStart {
+                if self.dragGesture == .idle {
                     self.beginDragGesture(with: event)
                 }
                 self.dragBeganInDock = self.dragBeganInDock || self.eventBelongsToDock(event)
@@ -463,6 +500,9 @@ final class ShelfService: ObservableObject {
                 let defaults = UserDefaults.standard
                 if defaults.bool(forKey: DefaultsKey.shelfShakeToOpen) {
                     self.handleDrag(event)
+                }
+                if defaults.bool(forKey: DefaultsKey.shelfShiftToOpen) {
+                    self.handleShiftDrag(event)
                 }
                 if defaults.bool(forKey: DefaultsKey.shelfDropZoneEnabled) {
                     self.handleDragForDock(event)
@@ -485,6 +525,7 @@ final class ShelfService: ObservableObject {
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         mouseMonitor = nil
         shakeSamples.removeAll()
+        dragGesture = .idle
         dragSourceBundleIdentifier = nil
         dockedWatchdog?.invalidate()
         dockedWatchdog = nil
@@ -529,10 +570,25 @@ final class ShelfService: ObservableObject {
         }
     }
 
+    /// Opens the shelf at the cursor when Shift goes down during a content
+    /// drag, the same summon as the shake without the gesture. Mouse events
+    /// carry the modifier state, so this needs no keyboard monitoring; with
+    /// the pointer perfectly still it waits for the next drag event.
+    private func handleShiftDrag(_ event: NSEvent) {
+        let opens = dragGesture.shouldOpenWithShift(shiftDown: event.modifierFlags.contains(.shift)) {
+            isContentDragActive() && automaticOpenAllowed
+        }
+        guard opens else { return }
+        lastSummon = event.timestamp
+        shakeSamples.removeAll()
+        DispatchQueue.main.async { [weak self] in self?.summon() }
+    }
+
     private func isContentDragActive() -> Bool {
         let pasteboard = NSPasteboard(name: .drag)
         return ShelfInteractionSupport.isContentDrag(
-            baselineChangeCount: dragBaselineChangeCount,
+            gestureChangeCount: dragBaselineChangeCount,
+            restingChangeCount: dragRestingChangeCount,
             changeCount: pasteboard.changeCount,
             beganInDock: dragBeganInDock,
             hasDroppableContent: { pasteboardHasDroppableContent(pasteboard) })
@@ -542,7 +598,7 @@ final class ShelfService: ObservableObject {
     /// reaches the global monitor, or the first dragged event when the window
     /// server consumed the down (window moves on macOS 27).
     private func beginDragGesture(with event: NSEvent) {
-        sawGestureStart = true
+        dragGesture = .tracking
         dragBaselineChangeCount = NSPasteboard(name: .drag).changeCount
         dragBeganInDock = eventBelongsToDock(event)
         dragSourceBundleIdentifier = sourceBundleIdentifier(for: event)
@@ -553,8 +609,16 @@ final class ShelfService: ObservableObject {
     /// mistake it for fresh content.
     private func closeDragGesture() {
         if !isInternalDragActive { NotchService.shared.fileDragChanged(false) }
-        sawGestureStart = false
+        dragGesture = .idle
         dragBaselineChangeCount = NSPasteboard(name: .drag).changeCount
+        dragRestingChangeCount = dragBaselineChangeCount
+    }
+
+    /// A drag from one of our own windows never reaches the global monitor,
+    /// so no gesture closes after it. What it left on the drag pasteboard is
+    /// absorbed here, or the next press in the Dock would count it (#2212).
+    func absorbOwnDrag() {
+        dragRestingChangeCount = NSPasteboard(name: .drag).changeCount
     }
 
     private func pasteboardHasDroppableContent(_ pasteboard: NSPasteboard) -> Bool {
@@ -658,16 +722,18 @@ final class ShelfService: ObservableObject {
     private func updateDockedProximity(at now: TimeInterval) -> Bool {
         var changed = false
         let mouse = NSEvent.mouseLocation
-        let anchor = statusItemFrameProvider?()
+        let anchor = Self.statusItemFrameProvider?()
         let screen = anchor.flatMap { rect in
             NSScreen.screens.first { $0.frame.intersects(rect) }
         }?.frame ?? NSScreen.main?.frame
 
+        // A badge at the top center is its own target; joining it to a far
+        // menu bar icon would make most of the menu bar open the card.
         let near = ShelfDockDragSupport.isPointNearDock(
             point: mouse,
             isProximate: dockedProximate,
             panelFrame: dockedPanel?.frame,
-            anchorFrame: anchor,
+            anchorFrame: dockedPlacement == .menuBar ? anchor : nil,
             screenFrame: screen)
 
         if dockedProximate {
@@ -727,7 +793,7 @@ final class ShelfService: ObservableObject {
             repeats: true
         ) { [weak self] _ in
             guard let self else { return }
-            guard self.dockedDragActive || self.sawGestureStart else {
+            guard self.dockedDragActive || self.dragGesture != .idle else {
                 self.dockedWatchdog?.invalidate()
                 self.dockedWatchdog = nil
                 return
@@ -948,6 +1014,12 @@ final class ShelfService: ObservableObject {
         let wanted = dockedFeatureOn && !isVisible
             && (itemCount > 0 || dockedDragActive || dockedForcedOpen)
         guard wanted else { hideDocked(); return }
+        let placement = ShelfDockPlacement.current()
+        if dockedPlacement != placement {
+            // Reposition again once the view has redrawn at its new size.
+            dockedPlacement = placement
+            scheduleDockedSync()
+        }
         let panel = ensureDockedPanel()
         if panel.contentViewController == nil {
             let host = NSHostingController(rootView: DockedShelfView().environmentObject(self))
@@ -964,31 +1036,38 @@ final class ShelfService: ObservableObject {
         dockedPanel.orderOut(nil)
     }
 
-    /// Anchors the docked panel under the menu bar icon, its top edge just
-    /// below the bar, and clamps it to that screen. The top edge stays put as
-    /// it grows and shrinks, so it reads as hanging from the icon. No frame
+    /// Anchors the docked panel under the menu bar icon (or at the top center
+    /// of that screen), its top edge just below the bar. The top edge stays put
+    /// as it grows and shrinks, so it reads as hanging from the bar. No frame
     /// animation: the panel resize and the SwiftUI content swap cannot be kept
     /// in step, and half-synced frames read as lag.
     private func positionDocked(_ panel: NSPanel) {
         let view = panel.contentViewController!.view
         view.layoutSubtreeIfNeeded()
         let size = view.fittingSize
-        let anchor = statusItemFrameProvider?()
-        let visible = (anchor.flatMap { rect in
+        let anchor = Self.statusItemFrameProvider?()
+        let screen = anchor.flatMap { rect in
             NSScreen.screens.first { $0.frame.intersects(rect) }
-        } ?? NSScreen.withMouse)?.visibleFrame ?? NSScreen.pointerVisibleFrame
-        var x = anchor.map { $0.midX - size.width / 2 } ?? (visible.maxX - size.width - 12)
-        x = min(max(visible.minX + 8, x), visible.maxX - size.width - 8)
-        let top = visible.maxY - 4
-        let frame = NSRect(x: x, y: top - size.height, width: size.width, height: size.height)
-        panel.setFrame(frame, display: true)
+        } ?? NSScreen.withMouse
+        let visible = screen?.visibleFrame ?? NSScreen.pointerVisibleFrame
+        let safeTop = screen.map { $0.frame.maxY - $0.safeAreaInsets.top } ?? visible.maxY
+        panel.setFrame(dockedPlacement.frame(size: size, visible: visible, safeTop: safeTop, anchor: anchor),
+                       display: true)
         panel.alphaValue = 1
         panel.orderFrontRegardless()
     }
 
     /// Borderless Shelf panels need key status after a tile click so standard
     /// keyboard selection commands can reach them without activating the app.
-    private final class KeyableShelfPanel: NSPanel, NSDraggingDestination {
+    private final class KeyableShelfPanel: OverlayPanel, NSDraggingDestination, ShelfPresentationWindow {
+        private(set) var shelfPresentationID = UUID()
+        func retireFileActions() { shelfPresentationID = UUID() }
+
+        override func orderOut(_ sender: Any?) {
+            retireFileActions()
+            super.orderOut(sender)
+        }
+
         func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
             let shelf = ShelfService.shared
             let accepts = !shelf.isInternalDragActive && shelf.canAcceptPasteboard(sender.draggingPasteboard)
@@ -1078,16 +1157,41 @@ final class ShelfService: ObservableObject {
         ShelfTooltipPopover.shared.hide()
     }
 
+    /// Clears everything except pinned items, the way the clipboard history
+    /// keeps its pinned entries. The tile's own remove button still takes a
+    /// pinned item away.
     func clear() {
+        shortcutSelectionRequests.invalidate()
         cancelPendingPromiseDeliveries()
-        let removed = items
-        items = []
-        selection = []
-        selectionAnchor = nil
-        expandedBatches = []
-        retireOwnedPayloads(in: removed)
+        let protected = protectedIDs
+        guard !protected.isEmpty else {
+            let removed = items
+            items = []
+            selection = []
+            selectionAnchor = nil
+            expandedBatches = []
+            retireOwnedPayloads(in: removed)
+            noteInteraction()
+            ShelfTooltipPopover.shared.hide()
+            return
+        }
+        let removable = leafIDs(in: items).subtracting(protected)
+        guard !removable.isEmpty else { return }
+        removeItems(Array(removable))
+    }
+
+    func toggleItemPin(_ id: UUID) {
+        guard item(withID: id) != nil else { return }
+        if pinnedIDs.contains(id) { pinnedIDs.remove(id) } else { pinnedIDs.insert(id) }
         noteInteraction()
-        ShelfTooltipPopover.shared.hide()
+    }
+
+    /// Pinned items and everything nested in a pinned pile.
+    private var protectedIDs: Set<UUID> {
+        guard !pinnedIDs.isEmpty else { return [] }
+        return items(withIDs: pinnedIDs, in: items).reduce(into: pinnedIDs) { ids, item in
+            ids.formUnion(allIDs(in: item.batchItems))
+        }
     }
 
     func toggleSelection(_ id: UUID) {
@@ -1142,6 +1246,11 @@ final class ShelfService: ObservableObject {
         selectedItems(in: items)
     }
 
+    func dragItemsForTile(_ id: UUID) -> [Item] {
+        guard let live = item(withID: id) else { return [] }
+        return dragItems(for: selection.contains(id) ? selectedItems() : [live])
+    }
+
     func dragItems(for item: Item) -> [Item] {
         dragItems(for: [item])
     }
@@ -1160,42 +1269,60 @@ final class ShelfService: ObservableObject {
     /// through its bookmark (the file may only have been moved or renamed).
     /// A healed tile is updated in place; what stays dead never joins a
     /// session, because every destination would refuse the dead URL.
+    ///
+    /// Thin, synchronous wrapper over `ShelfFileResolution` for callers that
+    /// already run off the main thread.
     func livingDragItems(in items: [Item]) -> [Item] {
-        items.compactMap { item in
-            guard case let .file(url) = item.payload else { return item }
-            if FileManager.default.fileExists(atPath: url.path) { return item }
-            guard let healed = rebookedItem(item) else { return nil }
-            // The tile swap rebuilds the tiles view; deferring it keeps the
-            // rebuild away from the drag session or context menu that is
-            // being constructed around the old tile right now.
+        let resolution = ShelfFileResolution.resolve(Self.resolutionCandidates(items))
+        let applied = Self.applying(resolution, to: items)
+        // The tile swap rebuilds the tiles view; deferring it keeps the
+        // rebuild away from the drag session or menu being built around the
+        // old tile right now.
+        for healed in applied.healed {
             DispatchQueue.main.async { [weak self] in self?.replaceItem(healed) }
-            return healed
         }
+        return applied.living
+    }
+
+    private static func resolutionCandidates(_ items: [Item]) -> [ShelfFileResolution.Candidate] {
+        items.compactMap { item in
+            guard case let .file(url) = item.payload else { return nil }
+            return ShelfFileResolution.Candidate(id: item.id, url: url, bookmark: item.bookmark)
+        }
+    }
+
+    /// Puts a resolution back onto the items it came from: text and links pass
+    /// through, dead files drop out, and healed files come back under the path
+    /// their bookmark found.
+    private static func applying(_ resolution: ShelfFileResolution.Result,
+                                 to items: [Item]) -> (living: [Item], healed: [Item]) {
+        var living: [Item] = []
+        var healedItems: [Item] = []
+        for item in items {
+            guard case .file = item.payload else {
+                living.append(item)
+                continue
+            }
+            guard let file = resolution.file(for: item.id) else { continue }
+            guard file.healed else {
+                living.append(item)
+                continue
+            }
+            let healed = Item(id: item.id, payload: .file(file.url),
+                              title: file.url.lastPathComponent,
+                              icon: item.icon, isImage: item.isImage,
+                              hasContentThumbnail: item.hasContentThumbnail,
+                              bookmark: file.bookmark ?? item.bookmark)
+            living.append(healed)
+            healedItems.append(healed)
+        }
+        return (living, healedItems)
     }
 
     /// Resolves a shelf bookmark without ever mounting drives or showing UI;
     /// nil when the file is truly gone.
     private static func resolvedBookmarkPath(_ bookmark: Data) -> String? {
-        var stale = false
-        guard let url = try? URL(resolvingBookmarkData: bookmark,
-                                 options: [.withoutUI, .withoutMounting],
-                                 relativeTo: nil,
-                                 bookmarkDataIsStale: &stale) else { return nil }
-        return url.path
-    }
-
-    /// A fresh Item for a file found again through its bookmark, new name
-    /// included; nil when there is no bookmark or the file is really gone.
-    private func rebookedItem(_ item: Item) -> Item? {
-        guard case .file = item.payload, let bookmark = item.bookmark,
-              let path = Self.resolvedBookmarkPath(bookmark),
-              FileManager.default.fileExists(atPath: path) else { return nil }
-        let resolved = URL(fileURLWithPath: path)
-        return Item(id: item.id, payload: .file(resolved),
-                    title: resolved.lastPathComponent,
-                    icon: item.icon, isImage: item.isImage,
-                    hasContentThumbnail: item.hasContentThumbnail,
-                    bookmark: (try? resolved.bookmarkData()) ?? bookmark)
+        ShelfPersistenceSupport.resolvedBookmarkPath(bookmark)
     }
 
     /// Swaps an item in place wherever it lives, top level or inside a
@@ -1231,44 +1358,94 @@ final class ShelfService: ObservableObject {
         if replace(in: &current) { items = current }
     }
 
-    /// Every grabbed payload is gone. Ghost-dragging dead URLs reads as "the
-    /// drag is broken", so the grab says why and retires the corpses the same
-    /// way a relaunch would. Files on unmounted volumes come back with their
-    /// drive, so they only sit the drag out and are kept.
-    func handleDeadDrag(_ items: [Item]) {
-        QuickToolHUD.show(icon: "tray.full", message: L10n.shared.s.shelfFileMissing)
-        let goneForever = items.filter { item in
-            guard case let .file(url) = item.payload else { return false }
-            let path = url.standardizedFileURL.path
-            guard let volumeRoot = ShelfPersistenceSupport.unmountedVolumeRoot(of: path) else {
-                return true
+    /// The action resolutions currently in flight, one per request. A request
+    /// is bound to the files it was made for, so a right-click on another tile
+    /// never receives the first selection's URLs; a repeat of the same request
+    /// is absorbed because that walk's one result is its presentation.
+    private var pendingFileActions = ShelfActionFlights<ShelfActionRequest>()
+
+    private var menuRequests = ShelfContextMenuRequests<ShelfActionRequest, NSEvent>()
+    private var menuResolution: ShelfFileResolution.Cancellation?
+    private var menuApplications: DispatchWorkItem?
+
+    private static func actionLeaves(_ leaves: [Item]) -> [ShelfActionLeaf] {
+        leaves.map { item in
+            guard case let .file(url) = item.payload else {
+                return ShelfActionLeaf(id: item.id, path: nil)
             }
-            return FileManager.default.fileExists(atPath: volumeRoot)
+            return ShelfActionLeaf(id: item.id, path: url.path)
         }
-        guard !goneForever.isEmpty else { return }
-        removeItems(goneForever.map(\.id))
     }
 
-    /// File actions use the current multi-selection when the clicked tile is
-    /// part of it; otherwise they stay scoped to that tile. Batches flatten to
-    /// their leaves just like an external drag.
-    func fileURLsForActions(startingAt item: Item) -> [URL] {
-        fileURLs(in: selection.contains(item.id) ? selectedItems() : [item])
+    /// Toolbar actions are scoped to their original shelf or island presentation.
+    func resolveActionFiles(_ presentation: ShelfActionPresentation, from origin: ShelfActionOrigin,
+                            completion: @escaping ([URL]) -> Void) {
+        let leaves = dragItems(for: selectionOrEverything)
+        let request = ShelfActionRequest(presentation: presentation, leaves: Self.actionLeaves(leaves), origin: origin)
+        guard pendingFileActions.begin(request) else { return }
+        ShelfFileResolution.resolve(Self.resolutionCandidates(leaves), on: Self.fileResolutionQueue) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.pendingFileActions.finish(request)
+                guard origin.isCurrent, !result.cancelled else { return }
+                if result.living.isEmpty, leaves.contains(where: \.holdsFile) {
+                    self.retireMissing(result)
+                }
+                completion(result.livingURLs)
+                self.applyHealedFiles(result, to: leaves)
+            }
+        }
     }
 
-    /// What the panel's own buttons act on: the selection when there is one,
-    /// everything otherwise, the way its trash button already reads. A grab
-    /// whose files have all died says so and retires them, exactly as a dead
-    /// drag does, rather than leaving a button that quietly does nothing.
-    func fileURLsForActions() -> [URL] {
-        let candidates = selectionOrEverything
-        let urls = fileURLs(in: candidates)
-        guard urls.isEmpty else { return urls }
-        let leaves = dragItems(for: candidates)
-        if leaves.contains(where: \.holdsFile) {
-            handleDeadDrag(leaves)
+    /// Pin acts on the clicked tile even when Open acts on the whole selection.
+    /// Keep that tile and its window until the menu returns, then apply any heal.
+    func resolveTileMenu(startingAt item: Item, from origin: ShelfActionOrigin, event: NSEvent,
+                         present: @escaping ([URL], [ShelfMenuApplication], NSEvent) -> Void) {
+        let leaves = dragItems(for: selection.contains(item.id) ? selectedItems() : [item])
+        let key = ShelfActionRequest(presentation: .contextMenu, leaves: Self.actionLeaves(leaves), origin: origin)
+        guard let ticket = menuRequests.begin(event, for: key) else { return }
+        menuResolution?.cancel()
+        menuApplications?.cancel()
+        menuResolution = ShelfFileResolution.resolve(Self.resolutionCandidates(leaves), on: Self.fileResolutionQueue) {
+            [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.menuRequests.owns(ticket) else { return }
+                self.menuResolution = nil
+                guard origin.isCurrent, !result.cancelled else {
+                    _ = self.menuRequests.finish(ticket)
+                    return
+                }
+                let urls = result.livingURLs
+                self.menuApplications = ShelfMenuSupport.prepare(for: urls, on: Self.menuPreparationQueue) {
+                    [weak self] applications in
+                    DispatchQueue.main.async {
+                        guard let self, let event = self.menuRequests.finish(ticket) else { return }
+                        self.menuApplications = nil
+                        guard origin.isCurrent else { return }
+                        present(urls, applications, event)
+                        self.applyHealedFiles(result, to: leaves)
+                    }
+                }
+            }
         }
-        return []
+    }
+
+    private func applyHealedFiles(_ resolution: ShelfFileResolution.Result, to items: [Item]) {
+        for file in resolution.living where file.healed {
+            guard let original = items.first(where: { $0.id == file.id }),
+                  let current = item(withID: file.id), current.payload == original.payload else { continue }
+            replaceItem(Item(id: current.id, payload: .file(file.url), title: file.url.lastPathComponent,
+                             icon: current.icon, isImage: current.isImage, hasContentThumbnail: current.hasContentThumbnail,
+                             bookmark: file.bookmark ?? current.bookmark))
+        }
+    }
+
+    /// Files on unmounted volumes come back with their drive, so they only
+    /// sit the action out and are kept.
+    private func retireMissing(_ resolution: ShelfFileResolution.Result) {
+        QuickToolHUD.show(icon: "tray.full", message: L10n.shared.s.shelfFileMissing)
+        guard !resolution.missingIDs.isEmpty else { return }
+        removeItems(resolution.missingIDs)
     }
 
     /// Whether those same candidates hold a file at all. It never touches the
@@ -1282,27 +1459,92 @@ final class ShelfService: ObservableObject {
         selection.isEmpty ? items : selectedItems()
     }
 
-    private func fileURLs(in candidates: [Item]) -> [URL] {
-        // Actions heal moved files the same way a drag does: Open or Reveal
-        // on a renamed file should find it, not shrug.
-        livingDragItems(in: dragItems(for: candidates)).compactMap { entry in
-            guard case let .file(url) = entry.payload else { return nil }
-            return url
+    struct PreparedDrag {
+        var living: [Item] = []
+        var replacements: [(original: Item, healed: Item)] = []
+        var missingIDs: [UUID] = []
+        var containsPackageContent = false
+    }
+
+    /// Resolve each payload for this gesture. In particular, a cached permission
+    /// to move a file must never survive a rename, symlink change or remount.
+    func prepareDrag(_ items: [Item], completion: @escaping (PreparedDrag) -> Void) -> DispatchWorkItem? {
+        guard items.contains(where: \.holdsFile) else {
+            completion(PreparedDrag(living: items))
+            return nil
+        }
+        // Lets the resolution notice a cancelled gesture even while it is busy
+        // walking a slow volume; the work item itself stays owned by the caller.
+        final class Cancellation {
+            weak var work: DispatchWorkItem?
+            var isCancelled: Bool { work?.isCancelled ?? true }
+        }
+        let cancellation = Cancellation()
+        let work = DispatchWorkItem {
+            let prepared = Self.readDragFiles(items) { cancellation.isCancelled }
+            DispatchQueue.main.async { completion(prepared) }
+        }
+        cancellation.work = work
+        Self.fileResolutionQueue.async(execute: work)
+        return work
+    }
+
+    private static func readDragFiles(_ items: [Item],
+                                      isCancelled: () -> Bool = { false }) -> PreparedDrag {
+        let resolution = ShelfFileResolution.resolve(Self.resolutionCandidates(items),
+                                                     wantsPackageContent: true,
+                                                     isCancelled: isCancelled)
+        guard !resolution.cancelled else { return PreparedDrag() }
+        let applied = Self.applying(resolution, to: items)
+        var prepared = PreparedDrag()
+        prepared.living = applied.living
+        prepared.missingIDs = resolution.missingIDs
+        prepared.containsPackageContent = resolution.containsPackageContent
+        prepared.replacements = applied.healed.compactMap { healed in
+            items.first { $0.id == healed.id }.map { (original: $0, healed: healed) }
+        }
+        return prepared
+    }
+
+    func finishPreparingDrag(_ prepared: PreparedDrag) {
+        if prepared.living.isEmpty {
+            QuickToolHUD.show(icon: "tray.full", message: L10n.shared.s.shelfFileMissing)
+            if !prepared.missingIDs.isEmpty { removeItems(prepared.missingIDs) }
+        }
+        // Replacing a healed tile rebuilds the view. Let its drag start first.
+        if !prepared.replacements.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                for pair in prepared.replacements where self.item(withID: pair.original.id)?.payload == pair.original.payload {
+                    self.replaceItem(pair.healed)
+                }
+            }
         }
     }
 
-    func beginInternalDrag(ids: [UUID], from window: NSWindow?) {
+    func beginInternalDrag(items draggedItems: [Item], from window: NSWindow?,
+                           containsPackageContent: Bool) {
         internalDragWindow = window
         if let window, window === NotchService.shared.presentationWindow {
             NotchService.shared.fileDragChanged(true, internalDrag: true)
         }
-        activeInternalDragIDs = ids
+        activeInternalDragIDs = draggedItems.map(\.id)
         internalDragWasMerged = false
+        internalDragHoldsPackageContent = containsPackageContent
+    }
+
+    /// Where a tile drag is now, so the island can step aside once its
+    /// tile leaves it.
+    func internalDragMoved(to screenPoint: CGPoint) {
+        guard !activeInternalDragIDs.isEmpty, let window = internalDragWindow,
+              window === NotchService.shared.presentationWindow else { return }
+        NotchService.shared.shelfDragMoved(to: screenPoint)
     }
 
     func finishInternalDrag(dropAccepted: Bool) -> [UUID] {
         defer {
             activeInternalDragIDs = []
+            internalDragHoldsPackageContent = false
             internalDragWasMerged = false
             if let window = internalDragWindow, window === NotchService.shared.presentationWindow {
                 NotchService.shared.fileDragChanged(false, internalDrag: true)
@@ -1324,11 +1566,12 @@ final class ShelfService: ObservableObject {
         guard !draggedIDs.isEmpty else { return }
 
         let defaults = UserDefaults.standard
+        let removableIDs = ShelfInteractionSupport.removableAfterDrag(draggedIDs, protectedIDs: protectedIDs)
         if ShelfInteractionSupport.shouldRemoveAfterDrag(
             dropAccepted: dropAccepted,
-            draggedItemCount: draggedIDs.count,
+            draggedItemCount: removableIDs.count,
             removeAfterDrop: defaults.bool(forKey: DefaultsKey.shelfRemoveAfterDrop)) {
-            removeItems(draggedIDs)
+            removeItems(removableIDs)
         }
         if ShelfInteractionSupport.shouldCloseAfterDrag(
             dropAccepted: dropAccepted,
@@ -1352,7 +1595,11 @@ final class ShelfService: ObservableObject {
     /// URL. Internal drops remain moves so stacking still works naturally.
     func sourceOperationMask(for context: NSDraggingContext) -> NSDragOperation {
         if context == .withinApplication { return .move }
-        return UserDefaults.standard.bool(forKey: DefaultsKey.shelfRemoveAfterDrop)
+        let protected = protectedIDs
+        return ShelfInteractionSupport.offersMoveOutside(
+            removeAfterDrop: UserDefaults.standard.bool(forKey: DefaultsKey.shelfRemoveAfterDrop),
+            dragIncludesPinned: activeInternalDragIDs.contains(where: protected.contains),
+            dragIncludesPackageContent: internalDragHoldsPackageContent)
             ? [.copy, .move]
             : .copy
     }
@@ -1419,7 +1666,7 @@ final class ShelfService: ObservableObject {
 
     func accept(draggingInfo: NSDraggingInfo) -> Bool {
         let accepted = acceptDrop(pasteboard: draggingInfo.draggingPasteboard)
-        if accepted, draggingInfo.draggingDestinationWindow === dockedPanel { dockDidAccept() }
+        if accepted { noteAcceptedDrop(draggingInfo) }
         return accepted
     }
 
@@ -1431,8 +1678,17 @@ final class ShelfService: ObservableObject {
         let accepted = receivers.isEmpty
             ? mergePasteboard(pasteboard, into: targetID)
             : beginPromisedFileReceive(receivers, additions: nonPromisedItems(from: pasteboard), mergeInto: targetID)
-        if accepted, draggingInfo.draggingDestinationWindow === dockedPanel { dockDidAccept() }
+        if accepted { noteAcceptedDrop(draggingInfo) }
         return accepted
+    }
+
+    /// A promised file reaches `append`, and with it `noteInteraction()`, only
+    /// once its asynchronous delivery completes, which can be after the grace
+    /// window in `endEdgePeekDrag` has retracted an edge peek. Noting the drop
+    /// here clears `edgePeekMatch` first, so that retract does nothing.
+    private func noteAcceptedDrop(_ draggingInfo: NSDraggingInfo) {
+        if draggingInfo.draggingDestinationWindow === dockedPanel { dockDidAccept() }
+        noteInteraction()
     }
 
     private func filePromiseReceivers(from pasteboard: NSPasteboard) -> [NSFilePromiseReceiver] {
@@ -1440,8 +1696,10 @@ final class ShelfService: ObservableObject {
             as? [NSFilePromiseReceiver] ?? []
     }
 
-    private func beginPromisedFileReceive(_ receivers: [NSFilePromiseReceiver], additions: [Item] = [],
+    private func beginPromisedFileReceive(_ receivers: [NSFilePromiseReceiver],
+                                          additions companions: (items: [Item], positions: [Int], promises: [Int]),
                                           mergeInto targetID: UUID?) -> Bool {
+        let additions = companions.items
         // Each receiver promises at least one file. Some legacy receivers
         // promise more, so the actual count is checked again before adding.
         let available = ShelfPersistenceSupport.maxLeaves - itemCount - additions.reduce(0) { $0 + $1.leafCount }
@@ -1479,7 +1737,10 @@ final class ShelfService: ObservableObject {
                 self.reportPromiseDeliveryProblem(title: strings.fullTitle, body: strings.fullBody)
                 return
             }
-            let receivedItems = additions + result.urls.map { self.fileItem(for: $0, deferImageThumbnail: true) }
+            let combined = additions + result.urls.map { self.fileItem(for: $0, deferImageThumbnail: true) }
+            let receivedItems = ShelfPasteboardSupport.mergedItemIndices(
+                companionPositions: companions.positions, receiverIndices: result.receiverIndices,
+                promisePositions: companions.promises).map { combined[$0] }
             let added: Bool
             if receivedItems.isEmpty {
                 added = true
@@ -1555,6 +1816,28 @@ final class ShelfService: ObservableObject {
         defer { pasteboard.releaseGlobally() }
         pasteboard.writeObjects(urls.map { $0 as NSURL })
         return accept(pasteboard: pasteboard)
+    }
+
+    /// A picture another feature made, like a capture or an edited
+    /// screenshot, kept in the shelf's own store under its name. It leaves
+    /// with its item the way a pasted image does, so nothing is left behind
+    /// in the person's folders. Nothing waits on its thumbnail, so that is
+    /// decoded off the main thread. Answers the item's id, so the feature
+    /// can take it back, as a discarded capture does.
+    func shelveGeneratedFile(_ data: Data, named name: String) -> UUID? {
+        guard AppFeature.shelf.isAvailable,
+              UserDefaults.standard.bool(forKey: DefaultsKey.shelfEnabled),
+              ShelfPersistenceSupport.canAdd(existingLeaves: itemCount, newLeaves: 1) else { return nil }
+        let store = Self.storeDirectory ?? tempDir
+        guard let url = ShelfPersistenceSupport.writeGeneratedFile(data, named: name, in: store) else {
+            return nil
+        }
+        let item = fileItem(for: url, deferImageThumbnail: true)
+        guard append(item) else {
+            ShelfFilePromiseTransfer.discard([url], in: store)
+            return nil
+        }
+        return item.id
     }
 
     /// The pasteboard representation used when dragging an item out of the shelf.
@@ -1759,10 +2042,20 @@ final class ShelfService: ObservableObject {
         return entries.flatMap { items(from: $0) }
     }
 
-    private func nonPromisedItems(from pasteboard: NSPasteboard) -> [Item] {
-        (pasteboard.pasteboardItems ?? []).filter { item in
-            !item.types.contains { ShelfPasteboardSupport.isFilePromiseType($0.rawValue) }
-        }.flatMap { items(from: $0) }
+    /// Positions are pasteboard item indexes, so promised files can be put
+    /// back between the plain items they were dropped with.
+    private func nonPromisedItems(from pasteboard: NSPasteboard) -> (items: [Item], positions: [Int], promises: [Int]) {
+        var result: (items: [Item], positions: [Int], promises: [Int]) = ([], [], [])
+        for (index, entry) in (pasteboard.pasteboardItems ?? []).enumerated() {
+            if entry.types.contains(where: { ShelfPasteboardSupport.isFilePromiseType($0.rawValue) }) {
+                result.promises.append(index)
+            } else {
+                let found = items(from: entry)
+                result.items += found
+                result.positions += Array(repeating: index, count: found.count)
+            }
+        }
+        return result
     }
 
     /// Preserve each item's file/image/link/text preference in a mixed drop.
@@ -1993,6 +2286,8 @@ final class ShelfService: ObservableObject {
                 expandedBatches.remove(item.id)
             } else if children.count == 1 {
                 expandedBatches.remove(item.id)
+                // The pile dissolves into its last item, which keeps its pin.
+                if pinnedIDs.contains(item.id) { pinnedIDs.insert(children[0].id) }
                 kept.append(children[0])
             } else {
                 kept.append(batchItem(id: item.id, children: children))
@@ -2091,6 +2386,20 @@ final class ShelfService: ObservableObject {
             self.selectionAnchor = nil
         }
         expandedBatches.formIntersection(batchIDs(in: items))
+        let survivingPins = pinnedIDs.intersection(survivingIDs)
+        if survivingPins != pinnedIDs { pinnedIDs = survivingPins }
+    }
+
+    private func leafIDs(in items: [Item]) -> Set<UUID> {
+        var ids = Set<UUID>()
+        for item in items {
+            if case let .batch(children) = item.payload {
+                ids.formUnion(leafIDs(in: children))
+            } else {
+                ids.insert(item.id)
+            }
+        }
+        return ids
     }
 
     private func cleanTemporaryFiles(keeping keptPaths: Set<String>, writtenBefore cutoff: Date) {
@@ -2144,7 +2453,8 @@ final class ShelfService: ObservableObject {
     }
 
     private func persistItems() {
-        let persisted = items.map(Self.persistedItem(from:))
+        let pinned = pinnedIDs
+        let persisted = items.map { Self.persistedItem(from: $0, pinnedIDs: pinned) }
         Self.persistQueue.async {
             guard let data = try? JSONEncoder().encode(persisted) else { return }
             UserDefaults.standard.set(data, forKey: DefaultsKey.shelfItems)
@@ -2200,6 +2510,9 @@ final class ShelfService: ObservableObject {
                         return true
                     }
                     self.items = keptRestored + self.items
+                    let restoredPins = Self.pinnedIDs(in: sanitized)
+                        .intersection(self.allIDs(in: keptRestored))
+                    if !restoredPins.isEmpty { self.pinnedIDs.formUnion(restoredPins) }
                     self.startContentThumbnails(for: keptRestored)
                 }
                 // A store this build could not read whole is not an empty
@@ -2224,19 +2537,29 @@ final class ShelfService: ObservableObject {
         }
     }
 
-    private static func persistedItem(from item: Item) -> ShelfPersistedItem {
+    private static func persistedItem(from item: Item, pinnedIDs: Set<UUID>) -> ShelfPersistedItem {
+        let pinned = pinnedIDs.contains(item.id)
         switch item.payload {
         case let .file(url):
             return ShelfPersistedItem(id: item.id, kind: .file, title: item.title,
-                                      path: url.path, bookmark: item.bookmark)
+                                      path: url.path, bookmark: item.bookmark, pinned: pinned)
         case let .text(text):
-            return ShelfPersistedItem(id: item.id, kind: .text, title: item.title, text: text)
+            return ShelfPersistedItem(id: item.id, kind: .text, title: item.title, text: text,
+                                      pinned: pinned)
         case let .link(url):
             return ShelfPersistedItem(id: item.id, kind: .link, title: item.title,
-                                      url: url.absoluteString)
+                                      url: url.absoluteString, pinned: pinned)
         case let .batch(children):
             return ShelfPersistedItem(id: item.id, kind: .batch, title: item.title,
-                                      children: children.map(persistedItem(from:)))
+                                      children: children.map { persistedItem(from: $0, pinnedIDs: pinnedIDs) },
+                                      pinned: pinned)
+        }
+    }
+
+    private static func pinnedIDs(in persisted: [ShelfPersistedItem]) -> Set<UUID> {
+        persisted.reduce(into: Set<UUID>()) { ids, item in
+            if item.pinned == true { ids.insert(item.id) }
+            ids.formUnion(pinnedIDs(in: item.children ?? []))
         }
     }
 
@@ -2294,6 +2617,61 @@ final class ShelfService: ObservableObject {
     func toggle() {
         if NotchService.shared.openShelf(toggle: true) { return }
         isVisible ? hide() : summon()
+    }
+
+    /// With the option on and Finder in front, the shortcut brings the
+    /// selected files along, like dragging them onto the shelf. Without a
+    /// selection it keeps toggling, so the shortcut still closes the shelf.
+    func handleShortcut() {
+        guard shortcutMayAddFinderSelection,
+              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
+        else {
+            shortcutSelectionRequests.invalidate()
+            toggle()
+            return
+        }
+        let ticket = shortcutSelectionRequests.begin()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let urls = FinderBridge.selectionURLs()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch self.shortcutSelectionRequests.resolve(
+                    ticket, urls: urls, stillAllowed: self.shortcutMayAddFinderSelection,
+                    shelvedPaths: self.shelvedFilePaths) {
+                case .discard:
+                    return
+                case .toggle:
+                    self.toggle()
+                case let .add(urls):
+                    // A selection larger than the shelf holds is refused before
+                    // every file gets an icon, a thumbnail and a bookmark on the
+                    // main thread only to be thrown away.
+                    guard ShelfPersistenceSupport.canAdd(existingLeaves: self.itemCount,
+                                                         newLeaves: urls.count) else {
+                        NSSound.beep()
+                        self.toggle()
+                        return
+                    }
+                    if self.addFiles(urls) { self.summon() } else { self.toggle() }
+                }
+            }
+        }
+    }
+
+    /// The paths of the files on the shelf, piles included.
+    private var shelvedFilePaths: Set<String> {
+        Set(dragItems(for: items).compactMap { item -> String? in
+            guard case let .file(url) = item.payload else { return nil }
+            return url.standardizedFileURL.path
+        })
+    }
+
+    private var shortcutMayAddFinderSelection: Bool {
+        let defaults = UserDefaults.standard
+        return AppFeature.shelf.isAvailable
+            && defaults.bool(forKey: DefaultsKey.shelfEnabled)
+            && defaults.bool(forKey: DefaultsKey.shelfShortcutEnabled)
+            && defaults.bool(forKey: DefaultsKey.shelfShortcutAddsFinderSelection)
     }
 
     func togglePin() {

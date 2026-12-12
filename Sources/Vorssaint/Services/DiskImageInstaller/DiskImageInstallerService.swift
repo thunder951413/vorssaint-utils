@@ -19,7 +19,14 @@ final class DiskImageInstallerService {
         let appURL: URL
         let imageURL: URL
         let imageIdentity: FileIdentity
+        let hasDownloadOrigin: Bool
         let displayName: String
+
+        // A choice for an untagged image outside Downloads applies only to
+        // this install. Other downloads keep their saved cleanup preference.
+        func downloadTrashPreference(_ value: Bool) -> Bool? {
+            hasDownloadOrigin ? value : nil
+        }
     }
 
     private enum InstallFailure {
@@ -56,6 +63,7 @@ final class DiskImageInstallerService {
     private var pending: [Candidate] = []
     private var processingMounts = Set<String>()
     private var promptActive = false
+    private var installPrompt: NonModalAlert?
     private var progressPanel: NSPanel?
 
     private init() {}
@@ -86,6 +94,7 @@ final class DiskImageInstallerService {
         mountObserver = nil
         pending.removeAll()
         processingMounts.removeAll()
+        installPrompt?.dismiss(with: .alertSecondButtonReturn)
     }
 
     private func inspect(mountURL: URL) {
@@ -105,12 +114,29 @@ final class DiskImageInstallerService {
         }
     }
 
+    /// Only Homebrew's own images are excluded. An unrelated manual mount
+    /// must still be offered while a cask installation is running.
+    private static func isHomebrewImage(_ imageURL: URL) -> Bool {
+        guard let libraryURL = FileManager.default.urls(for: .libraryDirectory,
+                                                        in: .userDomainMask).first else { return false }
+        let cacheURL = libraryURL.appendingPathComponent("Caches/Homebrew", isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        let imagePath = imageURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let cachePath = cacheURL.path
+        return imagePath == cachePath || imagePath.hasPrefix(cachePath + "/")
+    }
+
     private func candidate(mountedAt mountURL: URL) -> Candidate? {
         let fm = FileManager.default
         let info = Self.run("/usr/bin/hdiutil", arguments: ["info", "-plist"])
         guard info.status == 0,
               let imageURL = DiskImageInstallerSupport.imageURL(mountedAt: mountURL,
                                                                  hdiutilInfo: info.output),
+              !Self.isHomebrewImage(imageURL),
+              DiskImageInstallerSupport.offersInstall(
+                volumeIsBrowsable: (try? mountURL.resourceValues(forKeys: [.volumeIsBrowsableKey]))?
+                    .volumeIsBrowsable,
+                imageURL: imageURL, temporaryDirectories: [fm.temporaryDirectory, URL(fileURLWithPath: "/tmp")]),
               let imageIdentity = Self.fileIdentity(at: imageURL),
               let entries = try? fm.contentsOfDirectory(at: mountURL,
                                                         includingPropertiesForKeys: [
@@ -143,6 +169,8 @@ final class DiskImageInstallerService {
                          appURL: appURL,
                          imageURL: imageURL,
                          imageIdentity: imageIdentity,
+                         hasDownloadOrigin: DiskImageInstallerSupport.hasDownloadOrigin(
+                            imageURL, downloadsURL: fm.urls(for: .downloadsDirectory, in: .userDomainMask).first),
                          displayName: DiskImageInstallerSupport.displayName(preferred: preferredName,
                                                                             appURL: appURL))
     }
@@ -161,7 +189,8 @@ final class DiskImageInstallerService {
 
         let defaults = UserDefaults.standard
         let trashDownload = NSButton(checkboxWithTitle: strings.trashDownloadOption, target: nil, action: nil)
-        trashDownload.state = defaults.bool(forKey: DefaultsKey.diskImageInstallerTrashesDownload) ? .on : .off
+        let savedTrash = defaults.bool(forKey: DefaultsKey.diskImageInstallerTrashesDownload)
+        trashDownload.state = candidate.downloadTrashPreference(savedTrash) == true ? .on : .off
         let revealApp = NSButton(checkboxWithTitle: strings.revealAppOption, target: nil, action: nil)
         revealApp.state = defaults.bool(forKey: DefaultsKey.diskImageInstallerRevealsApp) ? .on : .off
         let destinationPrompt = DiskImageInstallDestinationPrompt(alert: alert, strings: strings,
@@ -178,17 +207,33 @@ final class DiskImageInstallerService {
         options.frame = NSRect(origin: .zero, size: options.fittingSize)
         alert.accessoryView = options
 
-        NSApp.activate(ignoringOtherApps: true)
-        guard withExtendedLifetime(destinationPrompt, { alert.runModal() }) == .alertFirstButtonReturn else {
-            finishCurrentCandidate()
-            return
+        // Not runModal: this runs inside a main-queue block (the hop after the
+        // mount check), and a modal loop started there holds back later
+        // main-queue work, such as shortcut actions, until the alert closes.
+        // Its modal panel mode also stops default-mode timers (issue #1665).
+        installPrompt = NonModalAlert.present(alert, retaining: [destinationPrompt]) { [weak self] response in
+            guard let self else { return }
+            self.installPrompt = nil
+            guard response == .alertFirstButtonReturn else {
+                self.finishCurrentCandidate()
+                return
+            }
+            let trashesDownload = trashDownload.state == .on
+            let revealsApp = revealApp.state == .on
+            let usesUserApplications = userApplications.state == .on
+            if let preference = candidate.downloadTrashPreference(trashesDownload) {
+                defaults.set(preference, forKey: DefaultsKey.diskImageInstallerTrashesDownload)
+            }
+            defaults.set(revealsApp, forKey: DefaultsKey.diskImageInstallerRevealsApp)
+            defaults.set(usesUserApplications, forKey: DefaultsKey.diskImageInstallerUseUserApplications)
+            self.beginInstall(candidate, strings: strings, trashingDownload: trashesDownload,
+                              revealingApp: revealsApp, useUserApplications: usesUserApplications)
         }
-        let trashesDownload = trashDownload.state == .on
-        let revealsApp = revealApp.state == .on
-        let usesUserApplications = userApplications.state == .on
-        defaults.set(trashesDownload, forKey: DefaultsKey.diskImageInstallerTrashesDownload)
-        defaults.set(revealsApp, forKey: DefaultsKey.diskImageInstallerRevealsApp)
-        defaults.set(usesUserApplications, forKey: DefaultsKey.diskImageInstallerUseUserApplications)
+    }
+
+    private func beginInstall(_ candidate: Candidate, strings: DiskImageInstallerStrings,
+                              trashingDownload trashesDownload: Bool, revealingApp revealsApp: Bool,
+                              useUserApplications usesUserApplications: Bool) {
         showProgress(for: candidate, strings: strings)
 
         workQueue.async { [weak self] in
@@ -196,12 +241,14 @@ final class DiskImageInstallerService {
                                        useUserApplications: usesUserApplications)
                 ?? InstallResult(outcome: .failed(.copy), destinationURL: nil)
             DispatchQueue.main.async { [weak self] in
-                self?.hideProgress()
-                self?.present(result: result, candidate: candidate)
-                if revealsApp, result.outcome.isInstalled, let destinationURL = result.destinationURL {
-                    NSWorkspace.shared.activateFileViewerSelecting([destinationURL])
+                guard let self else { return }
+                self.hideProgress()
+                self.present(result: result, candidate: candidate) { [weak self] in
+                    if revealsApp, result.outcome.isInstalled, let destinationURL = result.destinationURL {
+                        NSWorkspace.shared.activateFileViewerSelecting([destinationURL])
+                    }
+                    self?.finishCurrentCandidate()
                 }
-                self?.finishCurrentCandidate()
             }
         }
     }
@@ -238,10 +285,10 @@ final class DiskImageInstallerService {
     }
 
     private static func makeProgressPanel() -> NSPanel {
-        let panel = NSPanel(contentRect: .zero,
-                            styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered,
-                            defer: false)
+        let panel = OverlayPanel(contentRect: .zero,
+                                 styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered,
+                                 defer: false)
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -351,7 +398,8 @@ final class DiskImageInstallerService {
         }
     }
 
-    private func present(result: InstallResult, candidate: Candidate) {
+    private func present(result: InstallResult, candidate: Candidate,
+                         completion: @escaping () -> Void) {
         let strings = FeatureStrings.diskImageInstaller(L10n.shared.language)
         let alert = NSAlert()
         let folder = result.destinationURL?.deletingLastPathComponent().path == "/Applications"
@@ -388,8 +436,8 @@ final class DiskImageInstallerService {
                 alert.informativeText = strings.failedBody
             }
         }
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        // Not runModal either: this runs inside the hop after the install.
+        NonModalAlert.present(alert) { _ in completion() }
     }
 
     private static func validBundle(at appURL: URL) -> Bool {

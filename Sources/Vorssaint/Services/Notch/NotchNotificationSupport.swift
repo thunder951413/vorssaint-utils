@@ -28,30 +28,78 @@ struct NotchSystemNotification: Equatable, Identifiable, Sendable {
 }
 
 struct NotchNotificationInbox {
+    struct ArrivalCheck: Equatable, Sendable {
+        let id: UUID
+        let openedAt: TimeInterval
+        var notBefore: TimeInterval { openedAt + NotchNotificationSupport.centerOpeningGrace }
+
+        func delay(at now: TimeInterval) -> TimeInterval { max(0, notBefore - now) }
+    }
+
     private(set) var items: [NotchSystemNotification] = []
+    /// Unconfirmed arrivals have their own limit, so opening the center
+    /// cannot evict saved messages or publish its list in the island.
+    private(set) var pendingItems: [NotchSystemNotification] = []
     private var seen = Set<UUID>()
     private var primed = false
+    private var opening: ArrivalCheck?
+
+    var arrivalCheck: ArrivalCheck? { pendingItems.isEmpty ? nil : opening }
+
+    mutating func windowCreated(at now: TimeInterval) {
+        opening = ArrivalCheck(id: UUID(), openedAt: now)
+    }
 
     mutating func update(_ live: [NotchSystemNotification]) -> [NotchSystemNotification] {
         let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        items = items.map { item in
+        func refreshed(_ item: NotchSystemNotification) -> NotchSystemNotification {
             if let current = byID[item.id] { return current }
             var expired = item; expired.canOpen = false
             return expired
         }
+        items = items.map(refreshed)
+        pendingItems = pendingItems.map(refreshed)
         var arrivals: [NotchSystemNotification] = []
         for item in live where seen.insert(item.id).inserted {
             guard primed else { continue }
-            items.insert(item, at: 0)
-            if items.count > NotchNotificationSupport.maximumItems { items.removeLast() }
-            arrivals.append(item)
+            if opening != nil {
+                pendingItems.append(item)
+                if pendingItems.count > NotchNotificationSupport.maximumItems { pendingItems.removeFirst() }
+            } else {
+                items.insert(item, at: 0)
+                if items.count > NotchNotificationSupport.maximumItems { items.removeLast() }
+                arrivals.append(item)
+            }
         }
         primed = true
-        if seen.count > 200 { seen = Set(items.map(\.id) + live.map(\.id)) }
+        if seen.count > 200 { seen = Set(items.map(\.id) + pendingItems.map(\.id) + live.map(\.id)) }
         return arrivals
     }
 
-    mutating func dismiss(_ id: UUID) { items.removeAll { $0.id == id } }
+    /// The opening stays unresolved across slow reads and failed focus
+    /// queries. Only a fresh check for this window may publish its arrivals.
+    mutating func settleArrivals(_ check: ArrivalCheck, centerFocused: Bool?, checkedAt: TimeInterval)
+        -> [NotchSystemNotification]? {
+        guard opening == check, checkedAt >= check.notBefore, let centerFocused else { return nil }
+        opening = nil
+        let arrivals = pendingItems
+        pendingItems.removeAll()
+        guard !centerFocused else { return [] }
+        for item in arrivals {
+            items.insert(item, at: 0)
+            if items.count > NotchNotificationSupport.maximumItems { items.removeLast() }
+        }
+        return arrivals
+    }
+
+    mutating func dismiss(_ id: UUID) {
+        items.removeAll { $0.id == id }
+        pendingItems.removeAll { $0.id == id }
+    }
+
+    /// Banners still on screen stay seen, so the next layout pass cannot
+    /// bring back what was just cleared; later arrivals are mirrored as usual.
+    mutating func clear() { items.removeAll(); pendingItems.removeAll() }
 }
 
 /// Only labelled notification text belongs in the mirror. Controls, widgets
@@ -68,6 +116,20 @@ enum NotchNotificationSupport {
     /// A brief grace avoids cutting off short alert tones when closing the
     /// original banner. This does not observe playback; longer sounds may stop.
     static let nativeCloseGrace: TimeInterval = 1.2
+    /// Opening the center makes a window, and the center takes the keyboard
+    /// a moment later. A read in between finds its list without the focus that
+    /// marks it as the open center.
+    static let centerOpeningGrace: TimeInterval = 0.3
+
+    /// Moving the window that holds a banner was measured on macOS 27, where
+    /// the center keeps its banners in one window it places again each time
+    /// it shows one. A moved banner stays where it was put on macOS 26 as
+    /// well, so the same close works there. Versions before 26 close the
+    /// original after the grace.
+    static var movesNativeWindow: Bool {
+        if #available(macOS 26, *) { return true }
+        return false
+    }
 
     /// Resolve only an unambiguous installed source. Formatting marks used by
     /// localized app labels are not part of the application's name.
@@ -84,6 +146,16 @@ enum NotchNotificationSupport {
             names.contains { label(app.name).compare($0, options: .caseInsensitive) == .orderedSame }
         }.map(\.bundleIdentifier))
         return matches.count == 1 ? matches.first : nil
+    }
+
+    /// Many messages arrive while their app is closed, so installed apps can
+    /// name a source too. A running match wins; otherwise the name must stay
+    /// unambiguous across both lists.
+    static func sourceBundleIdentifier(for names: [String],
+                                       running: [(name: String, bundleIdentifier: String)],
+                                       installed: [(name: String, bundleIdentifier: String)]) -> String? {
+        sourceBundleIdentifier(for: names, applications: running)
+            ?? sourceBundleIdentifier(for: names, applications: running + installed)
     }
 
     /// Native formatted descriptions include the app before the same labelled
@@ -140,6 +212,48 @@ enum NotchNotificationSupport {
               identifier.range(of: "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
                                options: .regularExpression) != nil else { return nil }
         return identifier
+    }
+}
+
+/// The banner beside the camera: the app's icon and title on one side, the
+/// message on the other. Both sides take the width the longer one needs, so
+/// a short message leaves no band of empty black at the ends, while a long
+/// one keeps the widest banner and wraps or truncates within it.
+enum NotchNotificationBannerLayout {
+    static let iconSize: CGFloat = 22
+    static let spacing: CGFloat = 8
+    static let wingRange: ClosedRange<CGFloat> = NotchNotice.minimumWing...190
+    /// The inset from the island's curved end, and a little air so the
+    /// fitted text never truncates where SwiftUI rounds its width.
+    static let inset: CGFloat = 16
+    static let air: CGFloat = 6
+    /// The fonts the banner draws with, so it is measured in the same ones.
+    static let titleFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+    static let messageFont = NSFont.systemFont(ofSize: 11)
+
+    /// A strip tall enough for two lines wraps a long message onto a second.
+    static func messageLines(stripHeight: CGFloat) -> Int { stripHeight >= 30 ? 2 : 1 }
+
+    /// The sender and the message each take a side as wide as they need. A
+    /// message that wraps takes the width its lines need once wrapped at the
+    /// widest side, not the whole side.
+    static func wings(for content: NotchNotificationContent, wrapsMessage: Bool = false) -> NotchNoticeWings {
+        func width(_ text: String, _ font: NSFont) -> CGFloat {
+            // A line or two is all the banner shows, and the widest wing is
+            // reached long before this much text.
+            (String(text.prefix(240)) as NSString).size(withAttributes: [.font: font]).width.rounded(.up)
+        }
+        let title = iconSize + spacing + width(content.compactTitle, titleFont)
+        var detail = width(content.compactDetail, messageFont)
+        let room = wingRange.upperBound - inset - air
+        if wrapsMessage, detail > room {
+            let wrapped = (String(content.compactDetail.prefix(240)) as NSString).boundingRect(
+                with: CGSize(width: room, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: messageFont])
+            detail = min(room, wrapped.width.rounded(.up))
+        }
+        func fitted(_ side: CGFloat) -> CGFloat { min(wingRange.upperBound, max(wingRange.lowerBound, side + inset + air)) }
+        return NotchNoticeWings(leading: fitted(title), trailing: fitted(detail))
     }
 }
 

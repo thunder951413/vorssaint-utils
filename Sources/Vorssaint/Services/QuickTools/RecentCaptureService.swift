@@ -82,10 +82,12 @@ final class RecentCaptureService: ObservableObject {
             return
         }
         removePanelMonitors()
+        // Ordering out alone keeps the confirmation attached for the next opening.
+        if let panel, let sheet = panel.attachedSheet { panel.endSheet(sheet) }
         panel?.orderOut(nil)
     }
 
-    private final class KeyableHistoryPanel: NSPanel {
+    private final class KeyableHistoryPanel: OverlayPanel {
         override var canBecomeKey: Bool { true }
     }
 
@@ -159,7 +161,12 @@ final class RecentCaptureService: ObservableObject {
         }
         panelLocalClickMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak panel] event in
-                if event.window !== panel { self?.hideHistoryWindow() }
+                // The Clear history confirmation is a sheet, a window of its own
+                // attached to the palette. Hiding on a click there closed the
+                // palette before the button could act (issue #3380).
+                if event.window !== panel, event.window?.sheetParent !== panel {
+                    self?.hideHistoryWindow()
+                }
                 return event
             }
         panelGlobalClickMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -253,7 +260,7 @@ final class RecentCaptureService: ObservableObject {
         }
     }
 
-    func recordRecording(at url: URL) {
+    func recordRecording(at url: URL, audioOnly: Bool = false) {
         guard RecentCaptureStore.isRegularFile(url) else { return }
         let id = UUID()
         let thumbnailName = "\(id.uuidString)-thumbnail.png"
@@ -261,10 +268,10 @@ final class RecentCaptureService: ObservableObject {
         let generation = currentClearGeneration()
 
         Task { @MainActor [weak self] in
-            let thumbnail = await Self.recordingThumbnail(at: url)
+            let thumbnail = audioOnly ? nil : await Self.recordingThumbnail(at: url)
             self?.storeRecording(at: url, id: id, createdAt: createdAt,
                                  thumbnailName: thumbnailName, thumbnail: thumbnail,
-                                 generation: generation)
+                                 generation: generation, audioOnly: audioOnly)
         }
     }
 
@@ -273,7 +280,7 @@ final class RecentCaptureService: ObservableObject {
                                 createdAt: Date,
                                 thumbnailName: String,
                                 thumbnail: CGImage?,
-                                generation: Int) {
+                                generation: Int, audioOnly: Bool) {
         queue.async { [weak self] in
             guard let self, self.currentClearGeneration() == generation,
                   let root = self.root, RecentCaptureStore.isRegularFile(url) else { return }
@@ -302,7 +309,8 @@ final class RecentCaptureService: ObservableObject {
                 anchorX: nil,
                 anchorY: nil,
                 anchorWidth: nil,
-                anchorHeight: nil)
+                anchorHeight: nil,
+                audioOnly: audioOnly)
             self.prepend(entry)
         }
     }

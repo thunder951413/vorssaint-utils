@@ -11,6 +11,7 @@ struct MixerInputDevice: Identifiable, Equatable {
     let uid: String
     let name: String
     let isDefault: Bool
+    let priorityTier: MixerRoutingSupport.PriorityTier
     fileprivate let audioObjectID: AudioObjectID
 }
 
@@ -49,19 +50,24 @@ final class AudioInputDeviceManager: ObservableObject {
     /// for as long as the audio daemon holds the device, and that is exactly
     /// the moment the listeners fire.
     private let halQueue = DispatchQueue(label: "com.vorssaint.utils.audioinput.hal", qos: .userInitiated)
-    /// The system input as it was before this app first pointed it somewhere
-    /// else, and the device it was pointed at. Choosing a microphone here
-    /// changes a system setting, so switching the feature off or quitting puts
-    /// the original back.
+    /// The system input before the singular preferred-microphone behavior
+    /// changed it, and the device that behavior applied. Priority selections
+    /// clear this pair and become the new system choice instead of a temporary
+    /// override that stop() would undo.
     private var inputDeviceBeforeOverride: String?
     private var appliedInputDeviceUID: String?
+    /// True while Audio device priority is steering the input: the singular
+    /// preferred-input enforcement steps aside so the two do not fight.
+    private(set) var inputPriorityIsActive = false
 
     private init() {}
 
     /// The microphone selector lives in the mixer panel section, so it
     /// follows the mixer's hub availability.
     func syncWithPreferences() {
-        if AppFeature.mixer.isAvailable {
+        inputPriorityIsActive = AppFeature.audioPriority.isAvailable
+            && UserDefaults.standard.bool(forKey: DefaultsKey.audioPriorityInputEnabled)
+        if AppFeature.mixer.isAvailable || AppFeature.audioPriority.isAvailable {
             start()
         } else {
             stop()
@@ -81,7 +87,14 @@ final class AudioInputDeviceManager: ObservableObject {
 
     func stop() {
         removeVolumeListeners()
-        restoreOriginalInputDevice()
+        // Priority selections are meant to survive a quit and the next
+        // launch. Only the singular preferred-microphone override is restored.
+        if !inputPriorityIsActive {
+            restoreOriginalInputDevice()
+        } else {
+            inputDeviceBeforeOverride = nil
+            appliedInputDeviceUID = nil
+        }
         guard listenerInstalled else { return }
         listenerInstalled = false
         // A sweep already reading the HAL must not publish into a manager that
@@ -101,11 +114,26 @@ final class AudioInputDeviceManager: ObservableObject {
         if preferredUnavailable { preferredUnavailable = false }
         if lastError != nil { lastError = nil }
         if inputVolume != nil { inputVolume = nil }
+        inputPriorityIsActive = false
+    }
+
+    func setInputPriorityActive(_ active: Bool) {
+        guard inputPriorityIsActive != active else { return }
+        inputPriorityIsActive = active
+        refresh.discardInFlight()
+        if listenerInstalled { refreshAndApply() }
     }
 
     func setPreferredInputDeviceUID(_ uid: String?) {
         volumeWriteLock.withLock { volumeWriteLifetime = UUID() }
         let sanitized = Defaults.sanitizedPreferredInputDeviceUID(uid)
+        // While priority owns input selection, the picker follows the actual
+        // current device. Keep the dormant single preferred choice untouched
+        // so it can resume when priority is disabled.
+        if inputPriorityIsActive {
+            if let sanitized { setCurrentInputDeviceUID(sanitized) }
+            return
+        }
         if let sanitized {
             UserDefaults.standard.set(sanitized, forKey: DefaultsKey.preferredInputDevice)
         } else {
@@ -117,6 +145,38 @@ final class AudioInputDeviceManager: ObservableObject {
         // previous preference and would publish it back for an instant.
         refresh.discardInFlight()
         refreshAndApply()
+    }
+
+    /// Points the system input at a concrete device without changing the
+    /// dormant preferred-microphone setting. A successful selection becomes
+    /// the new persistent system choice, so it also supersedes any restoration
+    /// record left by the singular preferred-microphone behavior. The HAL write
+    /// runs off-main: a device connecting or disappearing is exactly when
+    /// CoreAudio may block.
+    func setCurrentInputDeviceUID(_ uid: String) {
+        volumeWriteLock.withLock { volumeWriteLifetime = UUID() }
+        guard listenerInstalled,
+              uid != currentInputDeviceUID,
+              let device = inputDevices.first(where: { $0.uid == uid }) else { return }
+        refresh.discardInFlight()
+        halQueue.async { [weak self] in
+            let status = Self.setDefaultInputDevice(device.audioObjectID)
+            DispatchQueue.main.async {
+                guard let self, self.listenerInstalled else { return }
+                if status == noErr {
+                    self.inputDeviceBeforeOverride = nil
+                    self.appliedInputDeviceUID = nil
+                    if self.lastError != nil { self.lastError = nil }
+                } else {
+                    let message = "OSStatus \(status)"
+                    if self.lastError != message { self.lastError = message }
+                }
+                // Do not claim the device synchronously. The HAL may publish
+                // the new default a moment later; this refresh is the source
+                // of truth for the picker and priority-list highlight.
+                self.refreshAndApply()
+            }
+        }
     }
 
     func setInputVolume(_ volume: Double) {
@@ -133,14 +193,21 @@ final class AudioInputDeviceManager: ObservableObject {
             guard let self else { return }
             // Serialize with mute itself, including a mute requested while
             // this adjustment was waiting for the audio device.
-            MicMuteService.shared.withUnmutedInput(lifetime: muteLifetime) {
-                guard self.volumeWriteLock.withLock({ self.volumeWriteLifetime == lifetime }),
-                      Self.defaultInputDeviceUID() == uid else { return }
-                var deviceUID: CFString = "" as CFString
-                guard Self.read(device.audioObjectID, kAudioDevicePropertyDeviceUID, &deviceUID),
-                      deviceUID as String == uid,
-                      self.volumeWriteLock.withLock({ self.volumeWriteLifetime == lifetime }) else { return }
-                _ = Self.setInputVolume(Float32(clamped), for: device.audioObjectID)
+            let gain = Float32(clamped)
+            let mute = MicMuteService.shared
+            let deviceID = device.audioObjectID
+            mute.withUnmutedInput(lifetime: muteLifetime) {
+                Self.writeInputVolume(on: deviceID) { address in
+                    mute.writeMixerGain(for: uid, isCurrent: {
+                        Self.defaultInputDeviceID() == deviceID && Self.inputDeviceUID(for: deviceID) == uid
+                            && mute.inputVolumeAdjustmentLifetime == muteLifetime
+                            && self.volumeWriteLock.withLock { self.volumeWriteLifetime == lifetime }
+                    }) {
+                        var address = address
+                        var value = gain
+                        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, UInt32(MemoryLayout<Float32>.size), &value)
+                    }
+                }
             }
             DispatchQueue.main.async {
                 guard self.volumeWriteLock.withLock({ self.volumeWriteLifetime == lifetime }) else { return }
@@ -217,6 +284,8 @@ final class AudioInputDeviceManager: ObservableObject {
         let savedUID: String?
         let inputDeviceBeforeOverride: String?
         let mayApplyPreferred: Bool
+        let priorityIsActive: Bool
+        let preferredInputIsActive: Bool
         let volumeGeneration: Int
     }
 
@@ -252,7 +321,9 @@ final class AudioInputDeviceManager: ObservableObject {
             savedUID: Defaults.sanitizedPreferredInputDeviceUID(
                 UserDefaults.standard.string(forKey: DefaultsKey.preferredInputDevice)),
             inputDeviceBeforeOverride: inputDeviceBeforeOverride,
-            mayApplyPreferred: !applyingPreferred,
+            mayApplyPreferred: !applyingPreferred && !inputPriorityIsActive,
+            priorityIsActive: inputPriorityIsActive,
+            preferredInputIsActive: AppFeature.mixer.isAvailable,
             volumeGeneration: volumeRefreshGeneration)
 
         halQueue.async { [weak self] in
@@ -269,9 +340,12 @@ final class AudioInputDeviceManager: ObservableObject {
         let currentUID = defaultInputDeviceUID()
         let devices = inputDevices(defaultUID: currentUID)
         let availableUIDs = Set(devices.map(\.uid))
-        let resolution = MixerRoutingSupport.resolveInputDevice(preferredUID: savedUID,
-                                                                availableUIDs: availableUIDs,
-                                                                currentUID: currentUID)
+        let resolution = MixerRoutingSupport.resolveInputDevice(
+            preferredUID: savedUID,
+            availableUIDs: availableUIDs,
+            currentUID: currentUID,
+            priorityIsActive: request.priorityIsActive,
+            preferredInputIsActive: request.preferredInputIsActive)
 
         guard resolution.shouldApplyPreferred,
               request.mayApplyPreferred,
@@ -279,12 +353,12 @@ final class AudioInputDeviceManager: ObservableObject {
               let device = devices.first(where: { $0.uid == savedUID }) else {
             let volume = resolution.effectiveUID
                 .flatMap { uid in devices.first(where: { $0.uid == uid }) }
-                .flatMap { inputVolume(for: $0.audioObjectID) }
+                .flatMap { volumeReading(on: $0.audioObjectID, uid: $0.uid)?.gain }
             return RefreshSnapshot(savedUID: savedUID,
                                    currentUID: currentUID,
                                    devices: devices,
                                    resolution: resolution,
-                                   inputVolume: volume.map(Double.init),
+                                   inputVolume: volume,
                                    volumeGeneration: request.volumeGeneration,
                                    applied: nil)
         }
@@ -297,7 +371,7 @@ final class AudioInputDeviceManager: ObservableObject {
                                currentUID: currentUID,
                                devices: devices,
                                resolution: resolution,
-                               inputVolume: inputVolume(for: device.audioObjectID).map(Double.init),
+                               inputVolume: volumeReading(on: device.audioObjectID, uid: device.uid)?.gain,
                                volumeGeneration: request.volumeGeneration,
                                applied: AppliedInput(device: device,
                                                      status: status,
@@ -394,6 +468,7 @@ final class AudioInputDeviceManager: ObservableObject {
                              uid: $0.uid,
                              name: $0.name,
                              isDefault: $0.uid == device.uid,
+                             priorityTier: $0.priorityTier,
                              audioObjectID: $0.audioObjectID)
         }
         if inputDevices != updated {
@@ -506,7 +581,7 @@ final class AudioInputDeviceManager: ObservableObject {
     }
 
     private func scheduleVolumeRefresh(for deviceID: AudioObjectID) {
-        guard listenerInstalled, volumeDeviceID == deviceID else { return }
+        guard listenerInstalled, volumeDeviceID == deviceID, let uid = effectiveInputDeviceUID else { return }
         volumeRefreshGeneration &+= 1
         let generation = volumeRefreshGeneration
         // A drag can emit several property notifications for each step. Read
@@ -515,18 +590,28 @@ final class AudioInputDeviceManager: ObservableObject {
             guard let self,
                   self.listenerInstalled,
                   self.volumeDeviceID == deviceID,
+                  self.effectiveInputDeviceUID == uid,
                   self.volumeRefreshGeneration == generation else { return }
             self.halQueue.async { [weak self] in
-                let volume = Self.inputVolume(for: deviceID).map(Double.init)
+                guard let reading = Self.volumeReading(on: deviceID, uid: uid) else { return }
                 DispatchQueue.main.async {
                     guard let self,
                           self.listenerInstalled,
                           self.volumeDeviceID == deviceID,
+                          self.effectiveInputDeviceUID == reading.uid,
                           self.volumeRefreshGeneration == generation else { return }
-                    if self.inputVolume != volume { self.inputVolume = volume }
+                    if self.inputVolume != reading.gain { self.inputVolume = reading.gain }
                 }
             }
         }
+    }
+
+    /// A matching device can legitimately have no readable gain.
+    private static func volumeReading(on deviceID: AudioObjectID, uid: String) -> (uid: String, gain: Double?)? {
+        guard inputDeviceUID(for: deviceID) == uid else { return nil }
+        let gain = inputVolume(for: deviceID).map(Double.init)
+        guard inputDeviceUID(for: deviceID) == uid else { return nil }
+        return (uid, gain)
     }
 
     private static func isSettable(_ deviceID: AudioObjectID,
@@ -542,7 +627,9 @@ final class AudioInputDeviceManager: ObservableObject {
             var volume = Float32(0)
             var size = UInt32(MemoryLayout<Float32>.size)
             if AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &volume) == noErr {
-                return volume
+                // A device can report infinity or NaN. Treat that as no
+                // usable gain control instead of publishing it to the UI.
+                return volume.isFinite ? min(max(volume, 0), 1) : nil
             }
         }
 
@@ -559,35 +646,25 @@ final class AudioInputDeviceManager: ObservableObject {
             }
             return volume
         }
-        guard !channelVolumes.isEmpty else { return nil }
-        return channelVolumes.reduce(0, +) / Float32(channelVolumes.count)
+        // One unreadable channel makes the mean meaningless, so the whole
+        // control is treated as unavailable.
+        guard !channelVolumes.isEmpty, channelVolumes.allSatisfy(\.isFinite) else { return nil }
+        return min(max(channelVolumes.reduce(0, +) / Float32(channelVolumes.count), 0), 1)
     }
 
-    private static func setInputVolume(_ volume: Float32, for deviceID: AudioObjectID) -> Bool {
-        let clamped = min(max(volume, 0), 1)
+    private static func writeInputVolume(on deviceID: AudioObjectID,
+                                         write: (AudioObjectPropertyAddress) -> OSStatus?) {
         // Prefer a master control and stop at the first successful selector so
         // devices exposing both master and channels keep their channel balance.
         for var address in mainInputVolumeAddresses() where isSettable(deviceID, &address) {
-            var nextVolume = clamped
-            if AudioObjectSetPropertyData(deviceID, &address, 0, nil,
-                                          UInt32(MemoryLayout<Float32>.size),
-                                          &nextVolume) == noErr {
-                return true
-            }
+            guard let status = write(address), status != noErr else { return }
         }
 
         // With no usable master, every writable channel must be updated or a
         // channel-only microphone would remain partially unchanged.
-        var applied = false
         for var address in channelInputVolumeAddresses(for: deviceID) where isSettable(deviceID, &address) {
-            var nextVolume = clamped
-            if AudioObjectSetPropertyData(deviceID, &address, 0, nil,
-                                          UInt32(MemoryLayout<Float32>.size),
-                                          &nextVolume) == noErr {
-                applied = true
-            }
+            guard write(address) != nil else { return }
         }
-        return applied
     }
 
     private static func inputDevices(defaultUID: String?) -> [MixerInputDevice] {
@@ -622,21 +699,22 @@ final class AudioInputDeviceManager: ObservableObject {
                 continue
             }
 
-            var uidRef: CFString = "" as CFString
-            guard read(deviceID, kAudioDevicePropertyDeviceUID, &uidRef) else { continue }
-            let uid = uidRef as String
-            guard !uid.isEmpty else { continue }
+            guard let uid = inputDeviceUID(for: deviceID) else { continue }
 
             var nameRef: CFString = "" as CFString
             let name = read(deviceID, kAudioObjectPropertyName, &nameRef)
                 ? nameRef as String
                 : uid
-            guard name != "Vorssaint Mixer" else { continue }
+            guard !MicMuteSupport.isOwnDevice(name: name) else { continue }
+            var transportType: UInt32 = 0
+            _ = read(deviceID, kAudioDevicePropertyTransportType, &transportType)
 
             devices.append(MixerInputDevice(id: uid,
                                             uid: uid,
                                             name: name,
                                             isDefault: uid == defaultUID,
+                                            priorityTier: MixerRoutingSupport.PriorityTier(
+                                                transportType: transportType),
                                             audioObjectID: deviceID))
         }
 
@@ -656,14 +734,23 @@ final class AudioInputDeviceManager: ObservableObject {
             && size >= MemoryLayout<AudioObjectID>.size
     }
 
-    private static func defaultInputDeviceUID() -> String? {
+    private static func defaultInputDeviceID() -> AudioObjectID? {
         var defaultDevice = AudioObjectID(0)
         guard read(AudioObjectID(kAudioObjectSystemObject),
                    kAudioHardwarePropertyDefaultInputDevice, &defaultDevice),
               defaultDevice != 0 else { return nil }
+        return defaultDevice
+    }
+
+    private static func inputDeviceUID(for deviceID: AudioObjectID) -> String? {
         var uidRef: CFString = "" as CFString
-        guard read(defaultDevice, kAudioDevicePropertyDeviceUID, &uidRef) else { return nil }
-        return uidRef as String
+        guard read(deviceID, kAudioDevicePropertyDeviceUID, &uidRef) else { return nil }
+        let uid = uidRef as String
+        return uid.isEmpty ? nil : uid
+    }
+
+    private static func defaultInputDeviceUID() -> String? {
+        defaultInputDeviceID().flatMap(inputDeviceUID(for:))
     }
 
     @discardableResult

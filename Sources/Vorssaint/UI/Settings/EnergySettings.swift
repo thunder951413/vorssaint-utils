@@ -8,6 +8,7 @@ import SwiftUI
 /// Bluetooth on sleep. One card per feature, opened by a row that names it,
 /// says what it is doing right now and switches it.
 struct EnergySettings: View {
+    var focus: SettingsSectionAnchor?
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var features = FeatureRuntime.shared
     @ObservedObject private var awake = KeepAwakeManager.shared
@@ -17,6 +18,10 @@ struct EnergySettings: View {
     @AppStorage(DefaultsKey.brightnessControlEnabled) private var brightnessEnabled = false
     @AppStorage(DefaultsKey.brightnessKeysEnabled) private var brightnessKeysEnabled = false
     @AppStorage(DefaultsKey.brightnessOSDEnabled) private var brightnessOSDEnabled = false
+    @AppStorage(DefaultsKey.displayVolumeEnabled) private var displayVolume = false
+    @AppStorage(DefaultsKey.displayVolumeKeysEnabled) private var displayVolumeKeys = false
+    @AppStorage(DefaultsKey.brightnessKeyStep)
+    private var brightnessKeyStep = BrightnessSupport.KeyStep.standard.rawValue
     @AppStorage(DefaultsKey.extraBrightnessEnabled) private var extraBrightnessEnabled = false
     @AppStorage(DefaultsKey.extraBrightnessLevel) private var extraBrightnessLevel = 100
     @AppStorage(DefaultsKey.bluetoothSleepEnabled) private var bluetoothSleepEnabled = false
@@ -39,26 +44,26 @@ struct EnergySettings: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(l10n.s.tabEnergy).font(.title2.bold())
-                    Text(FeatureStrings.settingsPages(l10n.language).energyDescription)
+                    Text(pageTitle).font(.title2.bold())
+                    Text(pageDescription)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if AppFeature.keepAwake.isAvailable {
+                if (focus == nil || focus == .keepAwake), AppFeature.keepAwake.isAvailable {
                     keepAwakeCard
                         .settingsSectionAnchor(.keepAwake, cornerRadius: 16)
                     keepAwakeOptionsCard
                 }
-                if AppFeature.brightness.isAvailable {
+                if (focus == nil || focus == .brightness), AppFeature.brightness.isAvailable {
                     displaysCard
                         .settingsSectionAnchor(.brightness, cornerRadius: 16)
                 }
-                if AppFeature.extraBrightness.isAvailable {
+                if (focus == nil || focus == .extraBrightness), AppFeature.extraBrightness.isAvailable {
                     extraBrightnessCard
                         .settingsSectionAnchor(.extraBrightness, cornerRadius: 16)
                 }
-                if AppFeature.bluetoothSleep.isAvailable {
+                if (focus == nil || focus == .bluetoothSleep), AppFeature.bluetoothSleep.isAvailable {
                     bluetoothCard
                         .settingsSectionAnchor(.bluetoothSleep, cornerRadius: 16)
                 }
@@ -82,11 +87,41 @@ struct EnergySettings: View {
             keepAwakeIconTint = Defaults.sanitizedKeepAwakeIconTint(keepAwakeIconTint).rawValue
             keepAwakeActiveIcon = Defaults.sanitizedKeepAwakeActiveIcon(keepAwakeActiveIcon).rawValue
             keepAwakeMouseJiggleInterval = Defaults.sanitizedKeepAwakeMouseJiggleInterval(keepAwakeMouseJiggleInterval)
+            refreshVisibleServices()
+        }
+        .onChange(of: focus) { _, _ in refreshVisibleServices() }
+    }
+
+    private func refreshVisibleServices() {
+        if focus == nil || focus == .keepAwake {
             awake.refreshPasswordlessStatus()
-            // Displays may have changed since launch (docked, clamshell);
-            // re-check so the section never shows a stale availability.
+        }
+        if focus == nil || focus == .extraBrightness {
             ExtraBrightnessService.shared.syncWithPreferences()
+        }
+        if focus == nil || focus == .brightness {
+            // Displays may have changed since launch (docked, clamshell).
             BrightnessService.shared.refresh()
+        }
+    }
+
+    private var pageTitle: String {
+        switch focus {
+        case .keepAwake: return l10n.s.keepAwakeTitle
+        case .brightness: return FeatureStrings.brightness(l10n.language).pageTitle
+        case .extraBrightness: return l10n.s.extraBrightnessName
+        case .bluetoothSleep: return FeatureStrings.bluetoothSleep(l10n.language).pageTitle
+        default: return l10n.s.tabEnergy
+        }
+    }
+
+    private var pageDescription: String {
+        switch focus {
+        case .keepAwake: return FeatureStrings.hub(l10n.language).descKeepAwake
+        case .brightness: return FeatureStrings.brightness(l10n.language).hubDescription
+        case .extraBrightness: return FeatureStrings.hub(l10n.language).descExtraBrightness
+        case .bluetoothSleep: return FeatureStrings.bluetoothSleep(l10n.language).hubDescription
+        default: return FeatureStrings.settingsPages(l10n.language).energyDescription
         }
     }
 
@@ -143,7 +178,8 @@ struct EnergySettings: View {
     private var sessionStatus: String {
         guard awake.isActive else { return l10n.s.keepAwakeNormalRules }
         if awake.sessionTrigger == .automation {
-            return automationStrings.activeStatus(for: awake.activeAutomationConditions)
+            return automationStrings.activeStatus(for: awake.activeAutomationConditions,
+                                                  waitingForPower: awake.waitingForPower)
         }
         return l10n.s.keepAwakeUntilDisabled
     }
@@ -153,7 +189,7 @@ struct EnergySettings: View {
             get: { awake.isActive },
             set: { on in
                 if on {
-                    awake.activate(minutes: defaultDuration)
+                    awake.startLastPick()
                 } else if awake.isActive {
                     awake.toggle()
                 }
@@ -165,6 +201,8 @@ struct EnergySettings: View {
         let selected = defaultDuration == minutes
         return Button {
             defaultDuration = minutes
+            // A chosen default is the newest pick, so the switch starts it.
+            UserDefaults.standard.set(false, forKey: DefaultsKey.keepAwakeSwitchUsesUntil)
         } label: {
             Text(DurationPicker.title(for: minutes, l10n.s))
                 .font(.system(size: 11, weight: .medium))
@@ -249,6 +287,14 @@ struct EnergySettings: View {
                     .foregroundStyle(.red)
                     .padding(.leading, settingsRowTextInset)
             }
+            if awake.clamshellPreferred {
+                SettingsRow(symbol: "sun.min", title: l10n.s.dimScreenOnLidCloseTitle,
+                            caption: l10n.s.dimScreenOnLidCloseCaption) {
+                    Toggle(l10n.s.dimScreenOnLidCloseTitle, isOn: $awake.dimScreenOnLidClose)
+                        .labelsHidden()
+                }
+                .padding(.leading, settingsRowTextInset)
+            }
         }
     }
 
@@ -276,7 +322,14 @@ struct EnergySettings: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(brightness.displays) { display in
-                        displayRow(display)
+                        VStack(alignment: .leading, spacing: 6) {
+                            displayRow(display)
+                            if display.isActive, let audio = display.audio {
+                                MonitorSpeakerVolumeRow(displayName: display.label, audio: audio,
+                                                        strings: strings, compact: false)
+                                    .padding(.leading, 38)
+                            }
+                        }
                     }
                 }
                 if let failure = brightness.displayControlFailure {
@@ -296,9 +349,16 @@ struct EnergySettings: View {
                                     BrightnessService.shared.syncWithPreferences()
                                 }
                         }
-                        DisplayBrightnessShortcutControls()
-                            .toggleStyle(TrailingSwitchToggleStyle())
-                            .padding(.leading, settingsRowTextInset)
+                        SettingsRow(symbol: "sun.min", title: strings.keyStep, caption: strings.keyStepCaption) {
+                            Picker(strings.keyStep, selection: brightnessKeyStepBinding) {
+                                Text(strings.keyStepStandard).tag(BrightnessSupport.KeyStep.standard)
+                                Text(strings.keyStepHalf).tag(BrightnessSupport.KeyStep.half)
+                                Text(strings.keyStepQuarter).tag(BrightnessSupport.KeyStep.quarter)
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                        }
+                        DisplayBrightnessShortcutControls(showsSettingsRow: true)
                         if brightness.brightnessOSDSupported {
                             SettingsRow(symbol: "sun.max", title: strings.osdToggle, caption: strings.osdCaption) {
                                 Toggle(strings.osdToggle, isOn: $brightnessOSDEnabled)
@@ -309,7 +369,31 @@ struct EnergySettings: View {
                                     }
                             }
                         }
-                        if (brightnessKeysEnabled || brightnessOSDEnabled), !permissions.accessibility {
+                        SettingsRow(symbol: "speaker.wave.2", title: strings.volumeToggle,
+                                    caption: strings.volumeCaption) {
+                            Toggle(strings.volumeToggle, isOn: $displayVolume)
+                                .labelsHidden()
+                                .onChange(of: displayVolume) { _, _ in
+                                    BrightnessService.shared.syncWithPreferences()
+                                }
+                        }
+                        if displayVolume {
+                            SettingsRow(symbol: "keyboard", title: strings.volumeKeysToggle,
+                                        caption: strings.volumeKeysCaption) {
+                                Toggle(strings.volumeKeysToggle, isOn: $displayVolumeKeys)
+                                    .labelsHidden()
+                                    .onChange(of: displayVolumeKeys) { _, isOn in
+                                        if isOn { Permissions.shared.requestAccessibility() }
+                                        BrightnessService.shared.syncWithPreferences()
+                                    }
+                            }
+                            if displayVolumeKeys {
+                                MonitorVolumeKeyControls(strings: strings)
+                            }
+                        }
+                        if brightnessKeysEnabled || brightnessOSDEnabled || (displayVolume && displayVolumeKeys)
+                            || BrightnessSupport.KeyStep.sanitized(brightnessKeyStep) != .standard,
+                           !permissions.accessibility {
                             PermissionRow(kind: .accessibility)
                         }
                         Text(strings.externalCaption)
@@ -326,6 +410,18 @@ struct EnergySettings: View {
         }
     }
 
+    /// A finer step answers the keys in place of the system, which takes the
+    /// same permission as the other key options.
+    private var brightnessKeyStepBinding: Binding<BrightnessSupport.KeyStep> {
+        Binding {
+            BrightnessSupport.KeyStep.sanitized(brightnessKeyStep)
+        } set: { step in
+            brightnessKeyStep = step.rawValue
+            if step != .standard { Permissions.shared.requestAccessibility() }
+            BrightnessService.shared.syncWithPreferences()
+        }
+    }
+
     private func displayRow(_ display: BrightnessDisplay) -> some View {
         HStack(spacing: 12) {
             Image(systemName: display.isBuiltIn ? "laptopcomputer" : "display")
@@ -334,10 +430,13 @@ struct EnergySettings: View {
                 .frame(width: 26, height: 26)
                 .background((display.isActive ? Color.accentColor : Color.secondary).opacity(0.12),
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            Text(display.name)
+            Text(display.label)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(minWidth: 80, alignment: .leading)
+            if display.nameKey != nil {
+                DisplayRenameButton(display: display, language: l10n.language)
+            }
             if display.isActive, display.method != nil {
                 Slider(value: Binding(get: { display.brightness },
                                       set: { BrightnessService.shared.setBrightness(
@@ -345,7 +444,7 @@ struct EnergySettings: View {
                                           showOSD: brightnessOSDEnabled) }),
                        in: 0...1)
                     .disabled(brightness.isDisplayPending(display.id))
-                    .accessibilityLabel(display.name)
+                    .accessibilityLabel(display.label)
                 Text("\(Int((display.brightness * 100).rounded()))%")
                     .font(.system(.body, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -439,5 +538,33 @@ struct EnergySettings: View {
 
     private var displaySleepStrings: KeepAwakeDisplaySleepStrings {
         FeatureStrings.keepAwakeDisplaySleep(l10n.language)
+    }
+}
+
+private struct DisplayRenameButton: View {
+    let display: BrightnessDisplay
+    let language: AppLanguage
+    @State private var editing = false
+    @State private var draft = ""
+
+    var body: some View {
+        let rename = MediaImageConverterStrings.localized(language).rename
+        let actions = FeatureStrings.clipboard(language)
+        Button {
+            draft = display.customName ?? ""
+            editing = true
+        } label: {
+            Image(systemName: "pencil")
+        }
+        .buttonStyle(.borderless)
+        .help(rename)
+        .accessibilityLabel("\(rename) — \(display.label)")
+        .alert(rename, isPresented: $editing) {
+            TextField(display.name, text: $draft)
+            Button(actions.cancel, role: .cancel) {}
+            Button(actions.save) { BrightnessService.shared.renameDisplay(display, to: draft) }
+        } message: {
+            Text(display.name)
+        }
     }
 }

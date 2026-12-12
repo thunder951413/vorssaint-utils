@@ -6,18 +6,23 @@ import AppKit
 /// One decision per physical scroll sequence. No timer is needed for wheel
 /// devices without phases: the next event itself expires an old sequence.
 struct NotchGestureSupport {
-    enum Action: Equatable { case open, close, nextTrack, previousTrack }
+    enum Action: Equatable { case open, close, nextTrack, previousTrack, nextPanel, previousPanel }
     private enum Axis { case horizontal, vertical }
     private struct Origin {
         let vertical: Bool
         let horizontal: Bool
+        let panels: Bool
         let expanded: Bool
     }
     private var origin: Origin?
     private var axis: Axis?
+    private var pendingX = 0.0
+    private var pendingY = 0.0
     private var distance = 0.0
     private var fired = false
+    private var coasting = false
     private var lastTimestamp: TimeInterval?
+    private static let verticalThreshold = 16.0
 
     static func nativeInteraction(at view: NSView?) -> (control: Bool, scroll: Bool) {
         var control = false
@@ -44,15 +49,43 @@ struct NotchGestureSupport {
         return delta * (inverted ? 1 : -1) * (precise ? 1 : 24)
     }
 
+    static func allowsVertical(expanded: Bool, inHeader: Bool, musicSurface: Bool,
+                               control: Bool, scroll: Bool) -> Bool {
+        !control && (!expanded || inHeader || (musicSurface && !scroll))
+    }
+
     mutating func handle(x: Double, y: Double, timestamp: TimeInterval,
                          began: Bool, ended: Bool, momentum: Bool, precise: Bool, hasPhase: Bool,
-                         allowVertical: Bool, allowHorizontal: Bool, expanded: Bool) -> Action? {
+                         allowVertical: Bool, allowHorizontal: Bool, panels: Bool = false,
+                         expanded: Bool) -> Action? {
         guard timestamp.isFinite, x.isFinite, y.isFinite else { self = Self(); return nil }
-        if ended || momentum { self = Self(); return nil }
+        // A quick flick lifts the fingers before the swipe has travelled far
+        // enough. Its momentum can finish the opening or closing it began,
+        // never a track change. Trackpads can send one phaseless event between
+        // the lift and the momentum; it belongs to the same flick. Momentum
+        // that pauses, or turns sideways like the end of a track swipe, stops.
+        let transition = coasting && !momentum && !hasPhase && precise
+            && lastTimestamp.map({ timestamp >= $0 && timestamp - $0 <= 0.35 }) == true
+        if momentum || transition {
+            guard coasting, !fired, let origin, let last = lastTimestamp,
+                  timestamp >= last, timestamp - last <= 0.35, abs(y) >= abs(x) * 1.5 else {
+                self = Self(); return nil
+            }
+            lastTimestamp = timestamp
+            distance += y
+            return verticalAction(expanded: origin.expanded)
+        }
+        if ended {
+            coasting = origin != nil && axis == .vertical && !fired
+            if coasting { lastTimestamp = timestamp } else { self = Self() }
+            return nil
+        }
+        if coasting { self = Self() }
         if hasPhase {
             if began {
                 self = Self()
-                origin = Origin(vertical: allowVertical, horizontal: allowHorizontal, expanded: expanded)
+                origin = Origin(vertical: allowVertical, horizontal: allowHorizontal, panels: panels,
+                                expanded: expanded)
             }
             // AppKit keeps a phased scroll attached to its original view.
             // A blocked beginning stays blocked, and an interrupted sequence
@@ -67,27 +100,45 @@ struct NotchGestureSupport {
         guard !fired else { return nil }
         let allowVertical = origin?.vertical ?? allowVertical
         let allowHorizontal = origin?.horizontal ?? allowHorizontal
+        // Like the axis, what a sideways swipe moves belongs to where it began.
+        let panels = origin?.panels ?? panels
         let expanded = origin?.expanded ?? expanded
         if axis == nil {
-            if precise, allowHorizontal, abs(x) > 0.2, abs(x) >= abs(y) * 1.5 { axis = .horizontal }
-            else if allowVertical, abs(y) > 0.2, abs(y) >= abs(x) * 1.5 { axis = .vertical }
+            // Establish intent from a little accumulated travel, not the first
+            // fraction of a point as the fingers touch the trackpad.
+            pendingX += x
+            pendingY += y
+            if precise, allowHorizontal, abs(pendingX) >= 4, abs(pendingX) >= abs(pendingY) * 1.5 {
+                axis = .horizontal
+                distance = pendingX
+            }
+            else if allowVertical, abs(pendingY) >= 4, abs(pendingY) >= abs(pendingX) * 1.5 {
+                axis = .vertical
+                distance = pendingY
+            }
             else { return nil }
+        } else {
+            distance += axis == .horizontal ? x : y
         }
         switch axis {
         case .horizontal where allowHorizontal:
-            distance += x
             guard abs(distance) >= 40 else { return nil }
             fired = true
+            // Fingers moving left bring in what lies to the right, as Spaces do.
+            if panels { return distance < 0 ? .nextPanel : .previousPanel }
             return distance < 0 ? .nextTrack : .previousTrack
         case .vertical where allowVertical:
-            distance += y
-            guard abs(distance) >= 24 else { return nil }
-            fired = true
-            if distance > 0, !expanded { return .open }
-            if distance < 0, expanded { return .close }
-            return nil
+            return verticalAction(expanded: expanded)
         default:
             return nil
         }
+    }
+
+    private mutating func verticalAction(expanded: Bool) -> Action? {
+        guard abs(distance) >= Self.verticalThreshold else { return nil }
+        fired = true
+        if distance > 0, !expanded { return .open }
+        if distance < 0, expanded { return .close }
+        return nil
     }
 }

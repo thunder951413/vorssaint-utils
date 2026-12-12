@@ -18,6 +18,7 @@ final class WindowMaximizer: ObservableObject {
     private var runLoopSource: CFRunLoopSource?
     private var pendingClick: ClickTarget?
     private var originalFrames: [CGWindowID: AXFrame] = [:]
+    private var maximizedFrames: [CGWindowID: AXFrame] = [:]
     private var frameAnimations: [CGWindowID: Timer] = [:]
     private var assistiveModeSuspensions: [CGWindowID: EnhancedUserInterfaceSuspension] = [:]
 
@@ -43,10 +44,7 @@ final class WindowMaximizer: ObservableObject {
 
     func stop() {
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-        }
-        if let tap { CFMachPortInvalidate(tap) }
+        MainHandledTap.retire(tap, source: runLoopSource)
         tap = nil
         runLoopSource = nil
         pendingClick = nil
@@ -55,6 +53,7 @@ final class WindowMaximizer: ObservableObject {
         for suspension in assistiveModeSuspensions.values { suspension.resume() }
         assistiveModeSuspensions.removeAll()
         originalFrames.removeAll()
+        maximizedFrames.removeAll()
         isRunning = false
     }
 
@@ -66,7 +65,7 @@ final class WindowMaximizer: ObservableObject {
 
         let mask = CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
             | CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
-        guard let tap = CGEvent.tapCreate(
+        guard let tap = MainHandledTap.create(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
@@ -85,7 +84,7 @@ final class WindowMaximizer: ObservableObject {
         self.tap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        MainHandledTap.serve(source)
         CGEvent.tapEnable(tap: tap, enable: true)
         isRunning = true
     }
@@ -138,6 +137,7 @@ final class WindowMaximizer: ObservableObject {
 
     private func target(at point: CGPoint) -> ClickTarget? {
         guard let candidate = WindowServerTrafficLightHitTest.candidate(at: point, button: .zoom),
+              !isExcluded(pid: candidate.pid),
               let element = elementAt(point: point),
               let window = topLevelWindow(from: element),
               role(of: window) == (kAXWindowRole as String),
@@ -156,26 +156,50 @@ final class WindowMaximizer: ObservableObject {
                            allowsNativeFallback: buttonFrame.allowsNativeFallback)
     }
 
+    /// The list is read here rather than cached: this only runs for a press on
+    /// a green button, and a restored backup needs no reload to take effect.
+    private func isExcluded(pid: pid_t) -> Bool {
+        let excluded = UserDefaults.standard.stringArray(forKey: DefaultsKey.windowMaximizeExcludedApps) ?? []
+        guard !excluded.isEmpty else { return false }
+        return WindowMaximizerSupport.excludes(
+            bundleIdentifier: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+            excludedBundleIdentifiers: excluded)
+    }
+
     @discardableResult
     private func toggle(_ target: ClickTarget) -> Bool {
         guard let current = frame(of: target.window),
               let screen = bestScreen(for: current)
         else { return false }
 
-        let maximized = axFrame(fromAppKit: screen.visibleFrame)
-        if current.isClose(to: maximized, tolerance: frameTolerance),
+        let maximized = axFrame(fromAppKit: screen.windowLayoutVisibleFrame)
+        // Revealing the strip may change its measured width before the second
+        // click. Restore from the frame actually applied, not only today's size.
+        let previousMaximized = maximizedFrames[target.windowID] ?? maximized
+        if (current.isClose(to: previousMaximized, tolerance: frameTolerance)
+            || current.isClose(to: maximized, tolerance: frameTolerance)),
            let original = originalFrames[target.windowID],
            original.size.width > 80,
            original.size.height > 80 {
             return changeFrame(to: original, of: target) { [weak self] success in
-                if success { self?.originalFrames.removeValue(forKey: target.windowID) }
+                if success {
+                    self?.originalFrames.removeValue(forKey: target.windowID)
+                    self?.maximizedFrames.removeValue(forKey: target.windowID)
+                }
             }
         } else {
             originalFrames[target.windowID] = current
-            if changeFrame(to: maximized, of: target, completion: { _ in }) {
+            maximizedFrames[target.windowID] = maximized
+            if changeFrame(to: maximized, of: target, completion: { [weak self] success in
+                if !success {
+                    self?.originalFrames.removeValue(forKey: target.windowID)
+                    self?.maximizedFrames.removeValue(forKey: target.windowID)
+                }
+            }) {
                 return true
             }
             originalFrames.removeValue(forKey: target.windowID)
+            maximizedFrames.removeValue(forKey: target.windowID)
             return false
         }
     }
@@ -335,6 +359,14 @@ final class WindowMaximizer: ObservableObject {
             restoreFrame(fallback, on: window)
             completion(false)
             return
+        }
+        if let actual = frame(of: window),
+           WindowMaximizerSupport.overshoots(actual.size, target: target.size) {
+            _ = applyFrame(AXFrame(origin: WindowMaximizerSupport.approachOrigin(for: target.origin,
+                                                                                 tolerance: frameTolerance),
+                                   size: target.size),
+                           on: window)
+            _ = applyFrame(target, on: window)
         }
         if let actual = frame(of: window), actual.isClose(to: target, tolerance: frameTolerance) {
             completion(true)

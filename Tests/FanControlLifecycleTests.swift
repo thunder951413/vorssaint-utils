@@ -12,6 +12,8 @@ enum FanControlLifecycleTests {
     }
 
     final class Remote: NSObject, FanControlXPCProtocol {
+        func restoreOwnedControl(withReply reply: @escaping (Data) -> Void) {}
+        func prepareForUnregister(withReply reply: @escaping (Data) -> Void) {}
         func status(withReply reply: @escaping (Data) -> Void) {}
         func startMaximumCooling(withReply reply: @escaping (Data) -> Void) {}
         func applyConfiguration(_ configuration: Data, withReply reply: @escaping (Data) -> Void) {}
@@ -36,6 +38,16 @@ enum FanControlLifecycleTests {
         var idleStops = 0
         var takeovers = 0
         var heartbeats = 0
+        var workspaceIsSleeping = false
+        var isWorking = false
+        var awaitingSystemControl = false
+        var checkingUnregister = false
+        var requestInFlight: FanControlRequest?
+        enum Access { case enabled }
+        var accessState = Access.enabled
+        func refreshAccessState() {}
+        func connectionLost(_ lost: Connection) { connection = nil }
+        func armSensorCurve(_ armed: Bool) { isCurveArmed = armed }
         func setCurveArmed(_ armed: Bool) { isCurveArmed = armed }
         func restoreAutomatic() { restores += 1 }
         func restoreThenUnregister() { unregisters += 1 }
@@ -45,10 +57,10 @@ enum FanControlLifecycleTests {
         func tryTakeOverIfNeeded() { takeovers += 1 }
         func heartbeat() { heartbeats += 1 }
         func proxy(errorHandler: @escaping (Connection) -> Void)
-            -> (proxy: FanControlXPCProtocol, connection: Connection)? {
+            -> FanControlXPCProtocol? {
             if connection == nil { connection = Connection() }
             errors.append(errorHandler)
-            return (Remote(), connection!)
+            return Remote()
         }
         deinit {
             timer?.invalidate()
@@ -61,13 +73,29 @@ enum FanControlLifecycleTests {
     }
 
     static func run(_ suite: TestSuite) {
+        var session = SensorFanSession(floor: 20, started: 0)
+        let curve = FanControlConfiguration.curve(sensor: .hottestCPU, threshold: 68)
+        let cool = FanControlTemperatureSample(readings: [.init(source: .hottestCPU, celsius: 60)], gpuPoweredDown: false)
+        let hot = FanControlTemperatureSample(readings: [.init(source: .hottestCPU, celsius: 92)], gpuPoweredDown: false)
+        suite.expect(session.level(curve, sample: cool, battery: nil, thermal: .nominal, now: 0, current: nil) == nil,
+                     "cool readings never start a sensor session")
+        suite.expect(session.level(curve, sample: hot, battery: nil, thermal: .nominal, now: 1, current: 20) == 100,
+                     "emergency heat bypasses smoothing")
+        session.smoothed = nil
+        _ = session.level(curve, sample: cool, battery: nil, thermal: .nominal, now: 3, current: 20)
+        suite.expect(!session.release, "brief cooling respects the minimum hold time")
+        _ = session.level(curve, sample: cool, battery: nil, thermal: .nominal, now: 35, current: 20)
+        suite.expect(session.release, "sustained cooling gives ownership back to the system")
+        suite.expect(session.level(.manual(level: 5), sample: cool, battery: 49, thermal: .nominal,
+                                   now: 36, current: 20) == 100, "battery heat overrides low manual demand")
+
         let armed = Service()
         armed.defaults.set(true, forKey: DefaultsKey.fanControlCurveArmed)
-        armed.syncWithPreferences()
+        armed.syncSensorCurve()
         suite.expect(armed.probes == 1 && armed.timer != nil && armed.isCurveArmed,
                      "persisted armed curve starts probing without opening the panel")
         let originalTimer = armed.timer
-        armed.syncWithPreferences()
+        armed.syncSensorCurve()
         suite.expect(armed.timer === originalTimer, "preference sync does not duplicate the timer")
         // A run-loop iteration may return for an unrelated event before the
         // timer fires. Keep tracking until the poll itself arrives.
@@ -80,22 +108,19 @@ enum FanControlLifecycleTests {
         armed.timer?.invalidate()
 
         let idle = Service()
-        idle.syncWithPreferences()
-        suite.expect(idle.timer == nil && idle.probes == 0 && idle.idleStops == 1,
+        idle.syncSensorCurve()
+        suite.expect(idle.timer == nil && idle.probes == 0 && idle.observations == 0,
                      "idle startup performs no polling")
-        idle.defaults.set(true, forKey: DefaultsKey.fanControlRecoveryNeeded)
-        idle.syncWithPreferences()
-        suite.expect(idle.restores == 1, "pending recovery takes precedence over curve startup")
         idle.available = false
         idle.isCurveArmed = true
-        idle.syncWithPreferences()
-        suite.expect(!idle.isCurveArmed && idle.unregisters == 1,
-                     "disabled feature disarms and unregisters")
+        idle.syncSensorCurve()
+        suite.expect(!idle.isCurveArmed,
+                     "disabled feature disarms")
 
         let service = Service()
         var firstReply: ((Data) -> Void)?
         var completions = 0
-        let success = FanControlIPC.encode(FanControlResponse(succeeded: true, snapshot: .empty, error: nil))
+        let success = FanControlIPC.encode(FanControlResponse(succeeded: true, snapshot: .empty, error: nil, supportsOwnedRestore: nil, localStopReason: nil, retryableApply: nil))
         service.send(replyTimeout: 0.1, { _, reply in firstReply = reply }, completion: { _ in completions += 1 })
         let originalConnection = service.connection!
         firstReply?(success)

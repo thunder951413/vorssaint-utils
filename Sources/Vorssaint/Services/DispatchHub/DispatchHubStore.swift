@@ -34,13 +34,8 @@ final class DispatchHubStore: ObservableObject {
     @Published var showSettings = false
     @Published var settingsFocusTarget: DispatchTargetID? = nil
 
-    var isPanelVisible: Bool = false {
-        didSet {
-            if isPanelVisible {
-                restartPollingIfNeeded(resetInterval: true)
-            }
-        }
-    }
+    private(set) var isPanelVisible = false
+    private var prefillTask: Task<Void, Never>?
 
     private let clipboardPrefill = ClipboardURLPrefill()
     private var pollTask: Task<Void, Never>?
@@ -91,13 +86,17 @@ final class DispatchHubStore: ObservableObject {
 
     // MARK: - Unified List & Counts
 
-    var allItems: [DispatchItem] {
+    private var unsortedItems: [DispatchItem] {
         var combined: [DispatchItem] = []
         combined.append(contentsOf: shizhiItems.map { .shizhi($0) })
         combined.append(contentsOf: teamsCards.map { .teams($0) })
         combined.append(contentsOf: failedItems.map { .failed($0) })
 
-        return combined.sorted { lhs, rhs in
+        return combined
+    }
+
+    var allItems: [DispatchItem] {
+        unsortedItems.sorted { lhs, rhs in
             if lhs.sortBucket != rhs.sortBucket {
                 return lhs.sortBucket < rhs.sortBucket
             }
@@ -123,10 +122,10 @@ final class DispatchHubStore: ObservableObject {
         }
     }
 
-    var allCount: Int { allItems.count }
-    var activeCount: Int { allItems.filter { $0.isActive }.count }
-    var pendingReplyCount: Int { allItems.filter { $0.isPendingReply }.count }
-    var doneCount: Int { allItems.filter { $0.isDone }.count }
+    var allCount: Int { shizhiItems.count + teamsCards.count + failedItems.count }
+    var activeCount: Int { unsortedItems.filter { $0.isActive }.count }
+    var pendingReplyCount: Int { unsortedItems.filter { $0.isPendingReply }.count }
+    var doneCount: Int { unsortedItems.filter { $0.isDone }.count }
 
     // MARK: - Panel Lifecycle Hooks
 
@@ -134,13 +133,7 @@ final class DispatchHubStore: ObservableObject {
         isPanelVisible = true
         browserErrorCaption = ""
         refreshConnectionStatesFromConfig()
-        if DispatchHubSettings.autoPrefillClipboard && isInputEmpty {
-            if let url = clipboardPrefill.consumeNewURL() {
-                urlInput = url
-                titleHint = ""
-                showPrefillHint(FeatureStrings.dispatchHub(L10n.shared.language).prefilledClipboard)
-            }
-        }
+        if DispatchHubSettings.autoPrefillClipboard && isInputEmpty { startPrefill(automatic: true) }
         Task {
             await syncAllOnOpen()
         }
@@ -149,6 +142,8 @@ final class DispatchHubStore: ObservableObject {
 
     func onPanelHidden() {
         isPanelVisible = false
+        prefillTask?.cancel()
+        prefillTask = nil
     }
 
     func stopAllPolling() {
@@ -168,15 +163,21 @@ final class DispatchHubStore: ObservableObject {
     // MARK: - Prefill Helpers
 
     func pasteFromClipboard() {
+        startPrefill(automatic: false)
+    }
+
+    private func startPrefill(automatic: Bool) {
         browserErrorCaption = ""
-        if let url = clipboardPrefill.readCurrentURL() {
-            urlInput = url
-            titleHint = ""
-            showPrefillHint(FeatureStrings.dispatchHub(L10n.shared.language).prefilledClipboard)
-        } else if let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty {
-            urlInput = raw
-            titleHint = ""
+        prefillTask?.cancel()
+        let original = urlInput
+        prefillTask = Task { [weak self] in
+            guard let self, let text = await self.clipboardPrefill.read(newOnly: automatic, allowText: !automatic),
+                  !Task.isCancelled, self.urlInput == original else { return }
+            self.urlInput = text
+            self.titleHint = ""
+            if self.parsedURL != nil {
+                self.showPrefillHint(FeatureStrings.dispatchHub(L10n.shared.language).prefilledClipboard)
+            }
         }
     }
 
@@ -220,16 +221,17 @@ final class DispatchHubStore: ObservableObject {
 
         let selectedMode = teamsMode
         Task {
-            await performSubmit(target: target, url: cleanURL, title: cleanTitle, note: cleanNote, teamsMode: selectedMode)
+            await performSubmit(target: target, url: cleanURL, title: cleanTitle, note: cleanNote, teamsMode: selectedMode, clearComposer: true)
         }
     }
 
-    func dispatchClipboardSilently() {
-        guard let urlText = clipboardPrefill.readCurrentURL(),
+    func dispatchClipboardSilently() async {
+        guard let urlText = await clipboardPrefill.read(),
               let url = DispatchRouter.parseURL(urlText) else {
             QuickToolHUD.show(icon: "exclamationmark.triangle", message: "剪贴板中没有有效链接")
             return
         }
+        guard AppFeature.dispatchHub.isAvailable, !isSubmitting else { return }
         let target = DispatchRouter.route(for: url).target
         guard DispatchHubSettings.isConfigured(target) else {
             DispatchHubService.shared.show()
@@ -238,9 +240,7 @@ final class DispatchHubStore: ObservableObject {
         }
         let targetName = target == .shizhi ? "拾知" : "Teams 回复助手"
         QuickToolHUD.show(icon: "paperplane.fill", message: "已发送到\(targetName)")
-        Task {
-            await performSubmit(target: target, url: url.absoluteString, title: "", note: "")
-        }
+        await performSubmit(target: target, url: url.absoluteString, title: "", note: "")
     }
 
     private func clearInputsAfterSubmit() {
@@ -261,8 +261,11 @@ final class DispatchHubStore: ObservableObject {
         url: String,
         title: String,
         note: String,
-        teamsMode: TeamsTriageMode = .summary
+        teamsMode: TeamsTriageMode = .summary,
+        clearComposer: Bool = false
     ) async {
+        guard !isSubmitting else { return }
+        let original = (urlInput, titleHint, noteInput, manualTarget, self.teamsMode)
         isSubmitting = true
         banner = nil
         defer { isSubmitting = false }
@@ -276,7 +279,6 @@ final class DispatchHubStore: ObservableObject {
                 let id = "shizhi:\(resp.item.id)"
                 selectedItemID = id
                 expandedItemID = id
-                clearInputsAfterSubmit()
                 restartPollingIfNeeded(resetInterval: true)
             case .teams:
                 let card = try await TeamsTriageClient.analyze(url: url, note: note, mode: teamsMode)
@@ -285,6 +287,8 @@ final class DispatchHubStore: ObservableObject {
                 let id = "teams:\(card.id)"
                 selectedItemID = id
                 expandedItemID = id
+            }
+            if clearComposer, original == (urlInput, titleHint, noteInput, manualTarget, self.teamsMode) {
                 clearInputsAfterSubmit()
             }
         } catch let err as DispatchError {
@@ -309,8 +313,10 @@ final class DispatchHubStore: ObservableObject {
     }
 
     func retryFailed(_ item: LocalFailedDispatch) {
-        failedItems.removeAll { $0.id == item.id }
+        guard !isSubmitting else { return }
         Task {
+            guard !isSubmitting else { return }
+            failedItems.removeAll { $0.id == item.id }
             await performSubmit(target: item.target, url: item.url, title: item.title, note: item.note)
         }
     }
@@ -330,7 +336,7 @@ final class DispatchHubStore: ObservableObject {
             let recent = try await ShizhiClient.fetchRecent(limit: 20)
             shizhiConnection = .connected
             // Merge server recent items with local list, preserving order by updatedAt
-            var byID = Dictionary(uniqueKeysWithValues: shizhiItems.map { ($0.id, $0) })
+            var byID = Dictionary(shizhiItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             for item in recent {
                 byID[item.id] = item
             }
@@ -407,12 +413,14 @@ final class DispatchHubStore: ObservableObject {
                     if Task.isCancelled { break }
                     do {
                         let fresh = try await ShizhiClient.fetchItem(id: uid)
+                        guard !Task.isCancelled else { return }
                         self.shizhiConnection = .connected
                         self.upsertShizhiItem(fresh)
                     } catch {
                         hadError = true
                     }
                 }
+                guard !Task.isCancelled else { return }
                 if hadError {
                     self.consecutivePollErrors += 1
                     if self.consecutivePollErrors >= 5 {
@@ -424,7 +432,7 @@ final class DispatchHubStore: ObservableObject {
                 }
                 delay = min(8.0, delay * 1.5)
             }
-            self?.pollTask = nil
+            if !Task.isCancelled { self?.pollTask = nil }
         }
     }
 
